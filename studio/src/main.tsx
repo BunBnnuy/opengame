@@ -1,9 +1,7 @@
 import { StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
-import { IconContext } from "@phosphor-icons/react";
 import { MotionApp } from "./motion/MotionApp";
 import { ShowThemeToggle } from "./components/ThemeToggle";
-import { readIconTokens } from "./styles/iconTokens";
 import { trackStudioEvent } from "./utils/studioTelemetry";
 import {
   errorProps,
@@ -12,18 +10,15 @@ import {
 } from "./utils/rejectionTelemetry";
 import { prefetchPreviewForHash } from "./utils/previewPrefetch";
 import { bindThumbnailPageLifecycle } from "./player/lib/thumbnailPageLifecycle";
-// Shared workspace host and discovery surface styles (imported before studio.css
-// and application.css to preserve exact cascade order across all lazy routes).
-import "./motion/skills.css";
-import "./motion/sceneDiscovery.css";
-import "./motion/assets.css";
+// Core Studio shell styles; route-specific surface sheets load lazily with their chunks.
 import "./styles/studio.css";
 import "./motion/theme.css";
 import "./motion/workspace.css";
-import "../../packages/design-system/studio.css";
+import "../../packages/design-system/studio/shell.css";
 import "./motion/application.css";
 import { MotionStudioHost } from "./motion/MotionStudioHost";
 import { StudioRouterProvider } from "./router/createAppRouter";
+import { preloadInitialRouteForLocation } from "./router/lazyPages";
 import { initializeDiagnostics, recordBrowserDiagnostic } from './motion/diagnostics';
 import { bindEmbeddedStudioTheme } from './utils/studioTheme';
 import { bindDesktopHost, notifyDesktopRendererReady } from './utils/platformHost';
@@ -144,20 +139,17 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 function mountStudio() {
+  preloadInitialRouteForLocation(location.pathname, location.search, location.hash);
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      {/* One icon size and weight for the whole app, taken from the theme file.
-          Icons that pass their own size or weight still win. */}
-      <IconContext.Provider value={readIconTokens()}>
-        <ShowThemeToggle.Provider value>
-          <MotionStudioHost>
-            <StudioRouterProvider>
-              <MotionApp />
-            </StudioRouterProvider>
-            {ComponentInspector && <Suspense fallback={null}><ComponentInspector /></Suspense>}
-          </MotionStudioHost>
-        </ShowThemeToggle.Provider>
-      </IconContext.Provider>
+      <ShowThemeToggle.Provider value>
+        <MotionStudioHost>
+          <StudioRouterProvider>
+            <MotionApp />
+          </StudioRouterProvider>
+          {ComponentInspector && <Suspense fallback={null}><ComponentInspector /></Suspense>}
+        </MotionStudioHost>
+      </ShowThemeToggle.Provider>
     </StrictMode>,
   );
 

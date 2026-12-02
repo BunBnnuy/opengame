@@ -874,6 +874,55 @@ it('renders justified equal-height Generations flows for both Image and Video wi
   expect(videoLightbox.textContent).toContain('Slow dolly across studio table');
 });
 
+/** A pointer click: a bare `.click()` reads as keyboard activation to Base UI. */
+function mouseClick(target: Element) {
+  const init = { bubbles: true, cancelable: true, composed: true, detail: 1 };
+  act(() => {
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...init, pointerType: 'mouse' }));
+    target.dispatchEvent(new MouseEvent('mousedown', init));
+    target.dispatchEvent(new PointerEvent('pointerup', { ...init, pointerType: 'mouse' }));
+    target.dispatchEvent(new MouseEvent('mouseup', init));
+    target.dispatchEvent(new MouseEvent('click', init));
+  });
+}
+
+it('routes the shared generation card menu to the card that opened it', async () => {
+  const { sceneDestination, studioScenes } = await import('./creativeStudios');
+  const studio = {
+    destination: sceneDestination(studioScenes.find(scene => scene.id === 'text-to-image')!),
+    catalog: { catalog: undefined, failed: false, retry: vi.fn() },
+    remember: vi.fn(),
+    chooseModel: vi.fn(),
+  };
+  await act(async () => root.render(<AssetsPage active studio={studio} />));
+  await flush();
+  const generationsTab = container.querySelectorAll<HTMLButtonElement>('.om-assets-heading .om-choice-tabs button')[1];
+  expect(generationsTab.textContent).toBe('Generations');
+  await act(async () => generationsTab.click());
+  await flush();
+
+  // Every card shares one payload-driven menu root, so the trigger's payload decides the target.
+  const cards = [...container.querySelectorAll<HTMLElement>('.om-gen-flow .om-gen-card')];
+  expect(cards).toHaveLength(2);
+  const secondTrigger = cards[1].querySelector<HTMLButtonElement>('[aria-label="More actions"]')!;
+  expect(secondTrigger.dataset.assetId).toBe('B');
+  expect(document.querySelector('[role="menu"]')).toBeNull();
+
+  mouseClick(secondTrigger);
+  // Fake timers: let Base UI's deferred popup mount run before asserting.
+  await act(async () => { await vi.advanceTimersByTimeAsync(32); });
+  const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="More actions"]');
+  expect(menu).not.toBeNull();
+  expect(menu!.textContent).toContain('Use as reference');
+
+  const details = [...menu!.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find(item => item.textContent === 'Asset details')!;
+  mouseClick(details);
+  await flush();
+  // The action resolved against the second card's asset, not the first one it shares a root with.
+  expect(previewName()).toBe('Picture B');
+});
+
 it('shows games made in Game Studio above the library and in their own category', async () => {
   vi.mocked(gameApi.catalog).mockResolvedValue({ games: [
     game('draft', { status: 'draft', title: 'Pixel art style, Shooter, Cyberpunk setting', style: 'pixel', setting: 'cyberpunk' }),
@@ -901,6 +950,33 @@ it('shows games made in Game Studio above the library and in their own category'
   await click('Open Station Defense in Game Studio');
   expect(new URL(location.href).pathname).toBe('/studios/game');
   expect(new URL(location.href).searchParams.get('game')).toBe('done');
+});
+
+it('keeps GameAssetsRow tile count aligned with the forced two-column rules on narrow gallery and workspace widths', async () => {
+  const fourGames = [
+    game('g1', { title: 'Game One', updatedAt: '2026-11-24T00:00:00.000Z' }),
+    game('g2', { title: 'Game Two', updatedAt: '2026-11-23T00:00:00.000Z' }),
+    game('g3', { title: 'Game Three', updatedAt: '2026-11-22T00:00:00.000Z' }),
+    game('g4', { title: 'Game Four', updatedAt: '2026-11-21T00:00:00.000Z' }),
+  ];
+  vi.mocked(gameApi.catalog).mockResolvedValue({ games: fourGames });
+  window.history.replaceState(null, '', '/?page=assets');
+
+  // Case 1: ~400px gallery (<= 520px asset-gallery breakpoint) renders 2 tiles instead of 1.
+  const widthSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+  await render();
+  expect(container.querySelectorAll('.om-asset-games .om-asset-tile')).toHaveLength(2);
+
+  // Case 2: 660px gallery inside a <=700px .om-assets-host workspace renders 2 tiles instead of 3.
+  widthSpy.mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains('om-assets-host')) return 680;
+    return 660;
+  });
+  await act(async () => {
+    root.render(<div className="om-assets-host"><AssetsPage active /></div>);
+  });
+  await flush();
+  expect(container.querySelectorAll('.om-asset-games .om-asset-tile')).toHaveLength(2);
 });
 
 it('hides the games row without games and offers Game Studio from the empty category', async () => {
@@ -1056,7 +1132,7 @@ it('shows Reference limit reached when another reference fills the last slot whi
   expect(document.body.textContent).toContain('Reference limit reached.');
 });
 
-it('supports multi-select in AssetPicker capped to remaining reference slots and rejects uncompressible >2 MiB drops early', async () => {
+it('supports multi-select in AssetPicker capped to remaining reference slots, preserves 2K PNG originals on drop, and rejects uncompressible >30 MiB drops early', async () => {
   const { mediaEditorDestination } = await import('./creativeStudios');
   const sunburst = { id: 'opendesign:gpt-image-2.6-sunburst', provider: 'opendesign', modelId: 'gpt-image-2.6-sunburst', label: 'gpt-image-2.6-sunburst', modality: 'image' as const, mode: 'text-to-image', source: 'live' as const, supportsImageReference: true, maxInputImages: 16 };
   const catalog = {
@@ -1093,7 +1169,7 @@ it('supports multi-select in AssetPicker capped to remaining reference slots and
   await click('Use selected (2)');
   expect(remember.mock.lastCall?.[0].references.map((item: { reference: { assetId: string } }) => item.reference.assetId)).toEqual(['r1', 'r2', 'r3', 'A', 'B']);
 
-  // Dropping an uncompressible > 2 MiB image on a fresh Image blend draft surfaces the 2 MiB error early without calling uploadLibraryAsset.
+  // Dropping a 4.5 MiB supported PNG imports the untouched original into the library without browser compression.
   await act(async () => root.unmount()); root = createRoot(container);
   vi.mocked(uploadLibraryAsset).mockClear();
   vi.stubGlobal('createImageBitmap', vi.fn(async () => { throw new Error('cannot decode'); }));
@@ -1105,13 +1181,23 @@ it('supports multi-select in AssetPicker capped to remaining reference slots and
     remember: vi.fn(), chooseModel: vi.fn(),
   };
   await act(async () => root.render(<AssetsPage active studio={freshStudio} />)); await flush();
-  const huge = new File([new Uint8Array(2 * 1024 * 1024 + 512)], 'huge.png', { type: 'image/png' });
+  const twoKPng = new File(['original-2k'], 'gpt-image-2-2k.png', { type: 'image/png' });
+  Object.defineProperty(twoKPng, 'size', { value: Math.round(4.5 * 1024 * 1024), configurable: true });
+  vi.mocked(uploadLibraryAsset).mockResolvedValueOnce(fixture('imported-2k'));
+  await act(async () => { lastComposerOnUploadFiles?.([twoKPng]); }); await flush();
+  expect(uploadLibraryAsset).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(uploadLibraryAsset).mock.calls[0]?.[0]).toBe(twoKPng);
+
+  // Dropping an uncompressible > 30 MiB image surfaces the 30 MiB error early without calling uploadLibraryAsset.
+  vi.mocked(uploadLibraryAsset).mockClear();
+  const huge = new File(['huge'], 'huge.png', { type: 'image/png' });
+  Object.defineProperty(huge, 'size', { value: 30 * 1024 * 1024 + 512, configurable: true });
   await act(async () => { lastComposerOnUploadFiles?.([huge]); }); await flush();
   expect(uploadLibraryAsset).not.toHaveBeenCalled();
   expect(lastComposerUploadingReferences).toBe(false);
-  expect(document.body.textContent).toContain('The reference image is larger than the 2 MiB OpenDesign upload limit.');
+  expect(document.body.textContent).toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
 
-  // Sub-2 MiB undecodable HEIC is rejected early without consuming slots from a following valid PNG.
+  // Undecodable HEIC is rejected early without consuming slots from a following valid PNG.
   const validPng = new File(['ok'], 'valid.png', { type: 'image/png' });
   const heic = new File([new Uint8Array(1024)], 'iphone.heic', { type: 'image/heic' });
   vi.mocked(uploadLibraryAsset).mockResolvedValueOnce(fixture('valid-after-heic'));
@@ -1120,7 +1206,7 @@ it('supports multi-select in AssetPicker capped to remaining reference slots and
   expect(document.body.textContent).toContain('OpenDesign does not accept this reference image format.');
 });
 
-it('keeps AssetPicker multi-select stable across in-flight uploads, ignores already-attached assets for quota, validates picked size, and stops batch on unmount', async () => {
+it('keeps AssetPicker multi-select stable across in-flight uploads, ignores already-attached assets for quota, allows 4.5 MiB 2K picks while rejecting >30 MiB picks, and stops batch on unmount', async () => {
   const { mediaEditorDestination } = await import('./creativeStudios');
   const sunburst = { id: 'opendesign:gpt-image-2.6-sunburst', provider: 'opendesign', modelId: 'gpt-image-2.6-sunburst', label: 'gpt-image-2.6-sunburst', modality: 'image' as const, mode: 'text-to-image', source: 'live' as const, supportsImageReference: true, maxInputImages: 16 };
   const catalog = {
@@ -1128,8 +1214,11 @@ it('keeps AssetPicker multi-select stable across in-flight uploads, ignores alre
     status: { routes: {}, providers: [{ id: 'opendesign', label: 'OpenDesign Cloud', available: true }] },
   };
   records.set('C', fixture('C'));
+  const twoKAsset = fixture('TWOK');
+  twoKAsset.versions[0].bytes = Math.round(4.5 * 1024 * 1024);
+  records.set('TWOK', twoKAsset);
   const bigLibraryAsset = fixture('BIG');
-  bigLibraryAsset.versions[0].bytes = 3 * 1024 * 1024;
+  bigLibraryAsset.versions[0].bytes = 31 * 1024 * 1024;
   records.set('BIG', bigLibraryAsset);
   const remember = vi.fn();
   // Asset A is already attached (plus 2 more -> 3 / 5 attached, 2 remaining).
@@ -1169,7 +1258,21 @@ it('keeps AssetPicker multi-select stable across in-flight uploads, ignores alre
   await click('Use selected (1)');
   expect(remember.mock.lastCall?.[0].references).toHaveLength(5);
 
-  // Oversized 3 MiB library asset is rejected immediately at pick time.
+  // 4.5 MiB 2K library asset is accepted at pick time for OpenDesign models; >30 MiB asset is rejected early.
+  await act(async () => root.unmount()); root = createRoot(container);
+  const rememberTwoK = vi.fn();
+  await act(async () => root.render(<AssetsPage active studio={{
+    destination: mediaEditorDestination('image-blend'),
+    draftKey: 'image-blend:2k-pick',
+    catalog: { catalog, failed: false, retry: vi.fn() },
+    remember: rememberTwoK, chooseModel: vi.fn(),
+  }} />)); await flush();
+  await click('References'); await flush();
+  const twoKDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  await act(async () => twoKDialog.querySelector<HTMLButtonElement>('[aria-label="Picture TWOK"]')!.click());
+  await click('Use selected (1)');
+  expect(rememberTwoK.mock.lastCall?.[0].references.map((item: { reference: { assetId: string } }) => item.reference.assetId)).toEqual(['TWOK']);
+
   await act(async () => root.unmount()); root = createRoot(container);
   const rememberBig = vi.fn();
   await act(async () => root.render(<AssetsPage active studio={{
@@ -1182,7 +1285,7 @@ it('keeps AssetPicker multi-select stable across in-flight uploads, ignores alre
   const bigDialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
   await act(async () => bigDialog.querySelector<HTMLButtonElement>('[aria-label="Picture BIG"]')!.click());
   await click('Use selected (1)');
-  expect(document.body.textContent).toContain('The reference image is larger than the 2 MiB OpenDesign upload limit.');
+  expect(document.body.textContent).toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
   expect(rememberBig.mock.lastCall?.[0].references ?? []).toHaveLength(0);
 
   // Unmounting mid-batch stops subsequent uploads in the batch.
@@ -1224,7 +1327,7 @@ it('keeps AssetPicker multi-select stable across in-flight uploads, ignores alre
   expect(rememberFallback.mock.lastCall?.[0].references).toHaveLength(5);
   expect(rememberFallback.mock.lastCall?.[0].references[4].reference.assetId).toBe('valid-5th');
 
-  // Codex-only edit-image does NOT enforce OpenDesign's 2 MiB limit on a valid 3 MiB PNG library asset.
+  // Codex-only edit-image does NOT enforce OpenDesign's 30 MiB limit on a valid library asset.
   await act(async () => root.unmount()); root = createRoot(container);
   const codexOnlyCatalog = {
     models: [
@@ -1253,7 +1356,7 @@ it('keeps AssetPicker multi-select stable across in-flight uploads, ignores alre
   expect(rememberCodex.mock.lastCall?.[0].references.map((item: { reference: { assetId: string } }) => item.reference.assetId)).toEqual(['BIG']);
 });
 
-it('rejects oversized generated assets when attaching from the Generations lightbox', async () => {
+it('attaches 4.5 MiB 2K generated assets from Generations lightbox and detail actions while rejecting >30 MiB generated assets', async () => {
   const { mediaEditorDestination } = await import('./creativeStudios');
   const sunburst = { id: 'opendesign:gpt-image-2.6-sunburst', provider: 'opendesign', modelId: 'gpt-image-2.6-sunburst', label: 'gpt-image-2.6-sunburst', modality: 'image' as const, mode: 'text-to-image', source: 'live' as const, supportsImageReference: true, maxInputImages: 16 };
   const catalog = {
@@ -1261,9 +1364,56 @@ it('rejects oversized generated assets when attaching from the Generations light
     status: { routes: {}, providers: [{ id: 'opendesign', label: 'OpenDesign Cloud', available: true }] },
   };
   records.clear();
+  const generatedTwoK = fixture('GEN2K');
+  generatedTwoK.versions[0].source = 'generation';
+  generatedTwoK.versions[0].bytes = Math.round(4.5 * 1024 * 1024);
+  records.set('GEN2K', generatedTwoK);
+  const rememberGen2k = vi.fn();
+  const useAsFirstFrame = vi.fn();
+  await act(async () => root.render(<AssetsPage active studio={{
+    destination: mediaEditorDestination('image-blend'),
+    draftKey: 'image-blend:gen-history-2k',
+    catalog: { catalog, failed: false, retry: vi.fn() },
+    remember: rememberGen2k, chooseModel: vi.fn(), useAsFirstFrame,
+  }} />)); await flush();
+
+  await act(async () => container.querySelectorAll<HTMLButtonElement>('.om-assets-heading .om-choice-tabs button')[1].click()); await flush();
+  await act(async () => { container.querySelector<HTMLButtonElement>('.om-gen-open')!.click(); }); await flush();
+  const lightbox2k = container.querySelector<HTMLElement>('[role="dialog"].om-gen-lightbox')!;
+  expect(lightbox2k).not.toBeNull();
+  const useRefBtn2k = [...lightbox2k.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('Use as reference'));
+  expect(useRefBtn2k).toBeDefined();
+  await act(async () => { useRefBtn2k!.click(); }); await flush();
+  expect(document.body.textContent).not.toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
+  expect(rememberGen2k.mock.lastCall?.[0].references.map((item: { reference: { assetId: string } }) => item.reference.assetId)).toEqual(['GEN2K']);
+
+  // Detail-page Use as first frame & Reference actions also work cleanly on 4.5 MiB 2K generated images.
+  await act(async () => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(<AssetsPage active />)); await flush();
+  await click('Picture GEN2K');
+  await click('Use as reference');
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Creation draft"]')?.dataset.referenceCount).toBe('1');
+  expect(document.body.textContent).not.toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
+
+  await act(async () => root.unmount()); root = createRoot(container);
+  const { findMediaStudio } = await import('../../../shared/studio-catalog');
+  const { studioDestination } = await import('./creativeStudios');
+  await act(async () => root.render(<AssetsPage active studio={{
+    destination: studioDestination(findMediaStudio('design')!, 'text-to-image'),
+    draftKey: 'design:detail-2k',
+    catalog: { catalog, failed: false, retry: vi.fn() },
+    remember: vi.fn(), chooseModel: vi.fn(), useAsFirstFrame,
+  }} />)); await flush();
+  await click('Picture GEN2K');
+  await click('Use as first frame');
+  expect(useAsFirstFrame).toHaveBeenCalledWith({ reference: { assetId: 'GEN2K', versionId: 'GEN2K-v1' }, name: 'Picture GEN2K' });
+
+  // Assets exceeding 30 MiB are still rejected when attaching from the Generations lightbox.
+  await act(async () => root.unmount()); root = createRoot(container);
+  records.clear();
   const generatedBig = fixture('GENBIG');
   generatedBig.versions[0].source = 'generation';
-  generatedBig.versions[0].bytes = 3 * 1024 * 1024;
+  generatedBig.versions[0].bytes = 31 * 1024 * 1024;
   records.set('GENBIG', generatedBig);
   const rememberGen = vi.fn();
   await act(async () => root.render(<AssetsPage active studio={{
@@ -1273,7 +1423,7 @@ it('rejects oversized generated assets when attaching from the Generations light
     remember: rememberGen, chooseModel: vi.fn(),
   }} />)); await flush();
 
-  expect(document.body.textContent).not.toContain('The reference image is larger than the 2 MiB OpenDesign upload limit.');
+  expect(document.body.textContent).not.toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
   expect(rememberGen).toHaveBeenCalled();
 
   await act(async () => container.querySelectorAll<HTMLButtonElement>('.om-assets-heading .om-choice-tabs button')[1].click()); await flush();
@@ -1283,7 +1433,7 @@ it('rejects oversized generated assets when attaching from the Generations light
   const useRefBtn = [...lightbox.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('Use as reference'));
   expect(useRefBtn).toBeDefined();
   await act(async () => { useRefBtn!.click(); }); await flush();
-  expect(document.body.textContent).toContain('The reference image is larger than the 2 MiB OpenDesign upload limit.');
+  expect(document.body.textContent).toContain('The reference image is larger than the 30 MiB OpenDesign limit.');
   expect(rememberGen.mock.lastCall?.[0].references).toEqual([]);
 });
 
@@ -1389,4 +1539,26 @@ it('validates Sound Studio picker references as audio or video and enforces capa
   expect(rememberVideo.mock.lastCall?.[0].references).toEqual([
     { reference: { assetId: 'VID1', versionId: 'VID1-v1' }, name: 'Demo clip' },
   ]);
+});
+
+it('uses backLabel and onBackToSource in AssetDetailWorkspace when opened from another surface', async () => {
+  const onAssetRoute = vi.fn();
+  const onBackToSource = vi.fn();
+  await act(async () => root.render(
+    <AssetsPage
+      active
+      routeId="A"
+      routeVersion="A-v1"
+      onAssetRoute={onAssetRoute}
+      backLabel="Back to Super Agent"
+      onBackToSource={onBackToSource}
+    />,
+  ));
+  await flush();
+
+  const backBtn = button('Back to Super Agent');
+  expect(backBtn).toBeTruthy();
+  await act(async () => backBtn!.click());
+  expect(onBackToSource).toHaveBeenCalledTimes(1);
+  expect(onAssetRoute).not.toHaveBeenCalledWith(null, null);
 });

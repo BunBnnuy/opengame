@@ -26,8 +26,18 @@ export function gameFields(game: GameCard) {
 }
 
 export function reportGameClick(area: GameArea, element: Click['element'], game?: GameCard | null,
-  extra: Pick<Click, 'game_option_kind' | 'game_view' | 'selected' | 'position' | 'filter_value'> = {}) {
+  extra: Pick<Click, 'game_option_kind' | 'game_view' | 'selected' | 'position' | 'filter_value' | 'collection_id' | 'hub_id'> = {}) {
   send('ui_click', { ...studio, area, element, ...(game ? gameFields(game) : {}), ...extra });
+}
+
+export function reportGameCollectionBannerView(collectionId: string) {
+  send('surface_view', {
+    ...studio,
+    area: 'game_market',
+    element: 'banner',
+    ...slugField('collection_id', collectionId),
+    ...slugField('hub_id', collectionId),
+  });
 }
 
 export type GameBrief = { genre: string | null; style: string | null; setting: string | null; orientation: 'landscape' | 'portrait'; multiplayer: boolean; playableAd: boolean; hasPrompt: boolean };
@@ -71,5 +81,59 @@ export function reportGameSearch(searchId: string, query: string, resultCount: n
     ...studio, area: 'game_market', search_id: searchId, search_keyword: keyword,
     query_length: query.trim().length, result_count: resultCount, outcome: 'success',
     ...(category && category !== 'all' ? optionId(category) : {}),
+  });
+}
+
+type Leaderboard = { id: NonNullable<Click['leaderboard_id']>; data: NonNullable<Click['leaderboard_data']> };
+
+/** One leaderboard column became visible (at least half on screen for a second); reported once per column per visit. */
+export function reportLeaderboardShown(board: Leaderboard) {
+  send('surface_view', { ...studio, area: 'game_leaderboard', element: 'leaderboard', leaderboard_id: board.id, leaderboard_data: board.data });
+}
+
+/** A game opened from a leaderboard; `position` is its 1-based rank in that column. */
+export function reportLeaderboardClick(board: Leaderboard, rank: number, game: GameCard) {
+  send('ui_click', { ...studio, area: 'game_leaderboard', element: 'open_game', leaderboard_id: board.id, leaderboard_data: board.data, position: rank, ...gameFields(game) });
+}
+
+/** The Leaderboards tab of Discover templates was opened; reported once each time the tab is shown. */
+export function reportLeaderboardTabShown() {
+  send('surface_view', { ...studio, area: 'game_leaderboard', element: 'library' });
+}
+
+/** A board chip above the leaderboards was pressed to jump to that board. */
+export function reportLeaderboardChipClick(board: Leaderboard) {
+  send('ui_click', { ...studio, area: 'game_leaderboard', element: 'collection_tab', leaderboard_id: board.id, leaderboard_data: board.data });
+}
+
+/** Inline Remix pressed directly on a leaderboard row. */
+export function reportLeaderboardRemix(board: Leaderboard, rank: number, game: GameCard) {
+  send('ui_click', { ...studio, area: 'game_leaderboard', element: 'remix_game', leaderboard_id: board.id, leaderboard_data: board.data, position: rank, ...gameFields(game) });
+}
+
+/** Region selector changed on the Leaderboards tab (slug id only, never free text). */
+export function reportLeaderboardRegionChange(region: string) {
+  send('ui_click', { ...studio, area: 'game_leaderboard', element: 'filter_option', ...slugField('filter_value', region) });
+}
+
+/** A blue-ocean gameplay opportunity row was used to seed an original game prompt (mechanic slug only, never prompts). */
+export function reportLeaderboardOpportunityClick(mechanicId: string, rank: number) {
+  send('ui_click', {
+    ...studio, area: 'game_leaderboard', element: 'try_prompt',
+    leaderboard_id: 'opportunities', leaderboard_data: 'live', position: rank,
+    ...slugField('filter_value', mechanicId),
+  });
+}
+
+/** The earnings news block in game info became visible; counts only, never names, amounts or links. */
+export function reportGameNewsShown(game: GameCard, itemCount: number, sample: boolean) {
+  send('surface_view', { ...studio, area: 'game_news', element: 'news', ...gameFields(game), news_item_count: itemCount, news_sample: sample });
+}
+
+/** A source link in the earnings news block was opened. */
+export function reportGameNewsSourceClick(game: GameCard, item: { id: string; sourceType: 'primary' | 'reported' | 'estimate'; sample?: boolean }, position: number) {
+  send('ui_click', {
+    ...studio, area: 'game_news', element: 'open_news_source', ...gameFields(game), position,
+    ...slugField('news_item_id', item.id), news_source_type: item.sample ? 'sample' : item.sourceType, news_sample: Boolean(item.sample),
   });
 }

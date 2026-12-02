@@ -133,6 +133,7 @@ export const ExploreDesignSection = memo(function ExploreDesignSection({
                       key={tpl.previewUrl}
                       active={active && previewIdx === null}
                       brandedFallback
+                      playOnHover={false}
                       src={tpl.previewUrl}
                       title={tpl.title}
                       badge={scen ? t(scen.label) : tpl.scenario}

@@ -17,19 +17,10 @@ vi.mock('./ExploreTemplates', () => ({
   useExploreTemplates: () => ({ pages: [], loading: false, error: null, retry: () => {} }),
   useExploreTemplateShelf: () => ({ items: [], categories: [], industries: [], collection: null, loading: false, error: null, retry: () => {} }),
 }));
-vi.mock('./useTemplatePlayback', () => ({
-  EXPLORE_TEMPLATE_PLAYERS: 4,
-  useTemplatePlayback: () => new Set<string>(),
-  useTemplatePlaybackActive: () => false,
-  useTemplatePlaybackStore: () => ({
-    subscribe: () => () => {},
-    isPlaying: () => false,
-    getSnapshot: () => new Set<string>(),
-    setPriority: () => {},
-  }),
-}));
 vi.mock('../design/scenes/ExploreDesignSection', () => ({ ExploreDesignSection: () => null }));
 
+import { BLACK_FRIDAY_CORRIDOR_ARTWORKS } from './blackFridayCorridorArtworks';
+import { ExploreBlackFridaySpotlight } from './ExploreBlackFridaySpotlight';
 import { ExploreStudios } from './ExploreStudios';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -80,6 +71,7 @@ function renderExplore(onModelHub = vi.fn()) {
           onModelHub={onModelHub}
           onCreators={vi.fn()}
           onMcp={vi.fn()}
+          onStartScenario={vi.fn()}
         />
       </WorkspaceChromeContext.Provider>
     </I18nProvider>;
@@ -111,6 +103,7 @@ it('shows the Black Friday hero and spotlight cards during the campaign window a
   const gptImageCard = container.querySelector<HTMLButtonElement>('[data-scene="gpt-image-2-6"]')!;
   expect(seedanceCard).not.toBeNull();
   expect(gptImageCard).not.toBeNull();
+  expect(gptImageCard.textContent).toContain('GPT Image 2.6');
 
   act(() => seedanceCard.click());
   act(() => gptImageCard.click());
@@ -130,4 +123,125 @@ it('removes the Black Friday hero and restores the previous Explore layout right
   expect(container.querySelector('[data-bf-hero]')).toBeNull();
   expect(container.querySelector('[data-bf-spotlight]')).toBeNull();
   expect(container.querySelector('h1.om-explore-title')).not.toBeNull();
+});
+
+it('keeps the Black Friday 3D corridor artwork deck bounded to owned WebP/AVIF hub covers and lazy-loads deeper rings', () => {
+  expect(BLACK_FRIDAY_CORRIDOR_ARTWORKS.length).toBeGreaterThanOrEqual(18);
+  expect(BLACK_FRIDAY_CORRIDOR_ARTWORKS.length).toBeLessThanOrEqual(24);
+  expect(new Set(BLACK_FRIDAY_CORRIDOR_ARTWORKS).size).toBe(BLACK_FRIDAY_CORRIDOR_ARTWORKS.length);
+  for (const src of BLACK_FRIDAY_CORRIDOR_ARTWORKS) {
+    expect(src).not.toMatch(/\.png(?:\?|$)/i);
+    expect(src).not.toContain('higgsfield.ai');
+    expect(src).not.toContain('/api/app-image');
+    expect(src).not.toContain('pbs.twimg.com');
+    if (/^https?:\/\//i.test(src)) {
+      expect(src).toMatch(/^https:\/\/releases\.open-design\.ai\//);
+    }
+  }
+
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(BLACK_FRIDAY_HERO_STARTS_AT);
+  renderExplore();
+
+  const hero = container.querySelector<HTMLElement>('[data-bf-hero]');
+  expect(hero?.getAttribute('data-playing')).toBe('true');
+
+  const corridorImgs = [...container.querySelectorAll<HTMLImageElement>('[data-bf-hero] [data-corridor-tile="art"] img')];
+  expect(corridorImgs.length).toBeGreaterThan(0);
+  expect(corridorImgs.some(img => img.getAttribute('loading') === 'eager')).toBe(true);
+  expect(corridorImgs.some(img => img.getAttribute('loading') === 'lazy')).toBe(true);
+  expect(corridorImgs.every(img => img.getAttribute('fetchpriority') === 'low')).toBe(true);
+  expect(new Set(corridorImgs.map(img => img.getAttribute('src'))).size).toBeLessThanOrEqual(24);
+});
+
+it('does not schedule idle requestAnimationFrame loops in a visible ExploreBlackFridaySpotlight until edge-pan interaction', () => {
+  const OriginalIO = globalThis.IntersectionObserver;
+  const OriginalRO = globalThis.ResizeObserver;
+  let ioCallback: IntersectionObserverCallback | null = null;
+  let ioTarget: Element | null = null;
+  let roCallback: ResizeObserverCallback | null = null;
+
+  class MockIntersectionObserver {
+    constructor(cb: IntersectionObserverCallback) { ioCallback = cb; }
+    observe(target: Element) { ioTarget = target; }
+    unobserve() {}
+    disconnect() {}
+  }
+  class MockResizeObserver {
+    constructor(cb: ResizeObserverCallback) { roCallback = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  globalThis.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
+  try {
+    act(() => root.render(
+      <I18nProvider initialLocale="en">
+        <ExploreBlackFridaySpotlight
+          active
+          onNavigate={vi.fn()}
+          onOpenMotionEditor={vi.fn()}
+          motionEditorDisabled={false}
+          onOpenBlackFriday={vi.fn()}
+          onModelHub={vi.fn()}
+        />
+      </I18nProvider>,
+    ));
+
+    const viewport = container.querySelector<HTMLDivElement>('.om-spotlight-edge-viewport')!;
+    const track = container.querySelector<HTMLDivElement>('.om-spotlight-edge-track')!;
+    expect(viewport).not.toBeNull();
+    expect(track).not.toBeNull();
+    Object.defineProperty(viewport, 'clientWidth', { configurable: true, value: 1000 });
+    Object.defineProperty(viewport, 'scrollWidth', { configurable: true, value: 1800 });
+    Object.defineProperty(track, 'scrollWidth', { configurable: true, value: 1800 });
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 1000,
+      width: 1000,
+      top: 0,
+      bottom: 400,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    act(() => {
+      roCallback?.([], {} as ResizeObserver);
+      ioCallback?.([{ isIntersecting: true, target: ioTarget! } as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      viewport.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 950, pointerType: 'mouse' }));
+    });
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    rafSpy.mockRestore();
+    globalThis.IntersectionObserver = OriginalIO;
+    globalThis.ResizeObserver = OriginalRO;
+  }
+});
+
+it('keeps the featured Motion Studio card still on hover', () => {
+  act(() => root.render(
+    <I18nProvider initialLocale="en">
+      <ExploreBlackFridaySpotlight
+        active
+        onNavigate={vi.fn()}
+        onOpenMotionEditor={vi.fn()}
+        motionEditorDisabled={false}
+        onOpenBlackFriday={vi.fn()}
+        onModelHub={vi.fn()}
+      />
+    </I18nProvider>,
+  ));
+  const card = container.querySelector<HTMLButtonElement>('[data-scene="motion"]')!;
+  act(() => card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+  expect(card.querySelector('img')).not.toBeNull();
+  expect(card.querySelector('video')).toBeNull();
 });

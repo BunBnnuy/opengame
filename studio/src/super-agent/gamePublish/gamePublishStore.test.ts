@@ -1,26 +1,86 @@
 // @vitest-environment happy-dom
+import { inflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { validProperties } from '../../../../tracking/core.ts';
+import { studioEvents } from '../../../../tracking/events.ts';
 
 const publish = vi.fn();
-vi.mock('../../components/webPublishClient', () => {
-  class WebPublishApiError extends Error {
-    constructor(readonly code: string, message: string, readonly status: number) { super(message); }
-  }
-  return { WebPublishApiError, webPublishClient: { publish: (...args: unknown[]) => publish(...args) } };
+vi.mock('../../components/webPublishClient', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../components/webPublishClient')>();
+  return {
+    ...actual,
+    webPublishClient: {
+      ...actual.webPublishClient,
+      publish: (...args: unknown[]) => publish(...args),
+    },
+  };
 });
 
 const wx = {
   state: vi.fn(),
+  listCredentials: vi.fn(),
   saveKey: vi.fn(),
+  setAppId: vi.fn(),
+  confirm: vi.fn(),
+  confirmUpload: vi.fn(),
+  ipCheck: vi.fn(),
+  preview: vi.fn(),
+  upload: vi.fn(),
 };
 vi.mock('./wechatClient', async importOriginal => ({ ...(await importOriginal<typeof import('./wechatClient')>()), wechatClient: wx }));
 const handoff = vi.fn();
 vi.mock('../../motion/superAgentHandoff', () => ({ queueSuperAgentHandoff: (payload: unknown) => handoff(payload) }));
+const sentEvents: Array<{ event: string; properties: Record<string, unknown> }> = [];
+vi.mock('../../motion/reporting', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../motion/reporting')>();
+  return {
+    ...actual,
+    send: vi.fn((event: string, properties: Record<string, unknown>) => {
+      sentEvents.push({ event, properties });
+    }),
+  };
+});
+const startBgTask = vi.fn();
+vi.mock('../backgroundSuperAgentTask', () => ({
+  startBackgroundSuperAgentTask: (...args: unknown[]) => startBgTask(...args),
+}));
+const getChat = vi.fn();
+const stopChat = vi.fn();
+const deleteChat = vi.fn();
+const trackSilentChat = vi.fn(() => () => {});
+vi.mock('../superAgentClient', () => ({
+  SILENT_PUBLISH_CHAT_PREFIX: '__opengame_publish_bg__:',
+  trackSilentPublishChat: (...args: unknown[]) => trackSilentChat(...args),
+  getSuperAgentChat: (...args: unknown[]) => getChat(...args),
+  stopSuperAgentChat: (...args: unknown[]) => stopChat(...args),
+  deleteSuperAgentChat: (...args: unknown[]) => deleteChat(...args),
+}));
+
+async function readBlobText(blob: Blob, zipped: boolean): Promise<string> {
+  if (!zipped) return blob.text();
+  const zip = new Uint8Array(await blob.arrayBuffer());
+  const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  const decoder = new TextDecoder('utf-8');
+  const parts: string[] = [];
+  let offset = 0;
+  while (offset + 30 <= zip.byteLength && view.getUint32(offset, true) === 0x04034b50) {
+    const method = view.getUint16(offset + 8, true);
+    const compSize = view.getUint32(offset + 18, true);
+    const nameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+    const raw = zip.subarray(offset + 30 + nameLen + extraLen, offset + 30 + nameLen + extraLen + compSize);
+    const bytes = method === 8 ? new Uint8Array(inflateRawSync(raw)) : new Uint8Array(raw);
+    parts.push(decoder.decode(bytes));
+    offset += 30 + nameLen + extraLen + compSize;
+  }
+  return parts.join('\n');
+}
 
 const { WebPublishApiError } = await import('../../components/webPublishClient');
-const { gamePublishActions, gamePublishSessionFor, gamePublishThreadFor, copyGamePublishLink, resetGamePublishStore } = await import('./gamePublishStore');
+const { gamePublishActions, gamePublishSessionFor, copyGamePublishLink, resetGamePublishStore } = await import('./gamePublishStore');
 const { PLAYABLE_NETWORKS } = await import('./playableNetworks');
-const { gamePublishPlatform } = await import('./platforms');
+const { ENABLED_PUBLISH_PLATFORMS, gamePublishPlatform, playableAdPlatform, sessionPublishPlatform } = await import('./platforms');
+const { platformIcons } = await import('../../../../packages/design-system/platform-icons.js');
 
 const GAME_HTML = '<!DOCTYPE html><html><head><title>Coin Jar</title><script src="game.js"></script></head><body><canvas></canvas><script>function openStore(id){window.open("https://example.com")}openStore("x")</script></body></html>';
 const input = {
@@ -50,43 +110,61 @@ function wechatStatus(current: (typeof KEYS)[number] | null, extra: Record<strin
   };
 }
 
-async function settle() { for (let i = 0; i < 20; i += 1) await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 0)); }
+async function settle() {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 40; i += 1) {
+    const pkgState = gamePublishSessionFor(input.artifactId)?.package?.state;
+    if (pkgState !== 'building') break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+}
 
 describe('gamePublishStore', () => {
   beforeEach(() => {
     resetGamePublishStore();
+    sentEvents.length = 0;
     publish.mockReset();
     publish.mockResolvedValue({ url: 'https://play.opendesign.app/g/abc', updated: false, publication: {}, deployment: {} });
     mockGameFiles();
     for (const fn of Object.values(wx)) fn.mockReset();
     handoff.mockReset();
+    startBgTask.mockReset();
+    startBgTask.mockResolvedValue({ ok: false, reason: 'no-agent' });
+    getChat.mockReset();
+    stopChat.mockReset();
+    stopChat.mockResolvedValue({ ok: true });
+    deleteChat.mockReset();
+    deleteChat.mockResolvedValue({ ok: true });
     wx.state.mockResolvedValue(wechatStatus('key'));
+    wx.listCredentials.mockResolvedValue({ saved: [] });
+    wx.setAppId.mockResolvedValue(wechatStatus('key'));
+    wx.ipCheck.mockResolvedValue(wechatStatus('port', { ipCheck: { allowed: true, checkedAt: 'now' } }));
+    wx.preview.mockResolvedValue(wechatStatus('upload', { preview: { createdAt: 'now', qrcodeUrl: '/motion-api/publish/wechat/preview-image/abc12345' } }));
+    wx.upload.mockResolvedValue(wechatStatus('testers', { upload: { state: 'done', version: '1.0.0', at: 'now' }, uploadedVersion: '1.0.0', nextVersion: '1.0.1' }));
+    wx.confirm.mockResolvedValue(wechatStatus('category'));
+    wx.confirmUpload.mockResolvedValue(wechatStatus('testers'));
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
-  it('OpenDesign is selected by default: picking a platform also publishes its link and tells the Agent', async () => {
+  it('OpenDesign is selected by default: picking WeChat also publishes its link without touching the conversation', async () => {
     gamePublishActions.open(input);
     expect(gamePublishSessionFor(input.artifactId)?.linkToo).toBe(true);
     gamePublishActions.choose(input.artifactId, 'wechat');
     expect(publish).toHaveBeenCalledWith('game', 'abc12345', expect.objectContaining({ filePath: 'index.html', deployMode: 'publish' }));
-    expect(handoff.mock.calls[0][0].hiddenInstructions).toContain('kept OpenDesign selected');
-    // Picked while the link is still publishing: the Agent must not claim it is live yet.
-    expect(handoff.mock.calls[0][0].hiddenInstructions).toContain('正在发布');
-    expect(handoff.mock.calls[0][0].hiddenInstructions).not.toContain('已发布');
-    await settle();
-    // Whether the link is still publishing or already live, the Agent never gets the URL to repeat.
-    expect(handoff.mock.calls[0][0].hiddenInstructions).not.toContain('play.opendesign.app');
+    expect(handoff).not.toHaveBeenCalled();
     await settle();
     expect(gamePublishSessionFor(input.artifactId)?.linkUrl).toBe('https://play.opendesign.app/g/abc');
   });
 
-  it('with OpenDesign unselected, picking a platform does not publish the link', async () => {
+  it('with OpenDesign unselected, picking WeChat does not publish the link or message the Agent', async () => {
     gamePublishActions.open(input);
     gamePublishActions.setLinkToo(input.artifactId, false);
     gamePublishActions.choose(input.artifactId, 'wechat');
     await settle();
     expect(publish).not.toHaveBeenCalled();
-    expect(handoff.mock.calls[0][0].hiddenInstructions).not.toContain('kept OpenDesign selected');
+    expect(handoff).not.toHaveBeenCalled();
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ view: 'step', platformId: 'wechat' });
     expect(gamePublishSessionFor(input.artifactId)?.linkUrl).toBeUndefined();
   });
@@ -98,34 +176,47 @@ describe('gamePublishStore', () => {
     expect(gamePublishSessionFor(input.artifactId)?.linkUrl).toBe('https://play.opendesign.app/g/abc');
   });
 
-  it('shows a failed publish as failed and can retry', async () => {
+  it('shows a failed publish as failed and can retry without polluting the chat on non-WeChat views', async () => {
     publish.mockRejectedValueOnce(new WebPublishApiError('AUTH_REQUIRED', 'Sign in first', 401));
     gamePublishActions.open(input);
     await gamePublishActions.publishLink(input.artifactId);
     let session = gamePublishSessionFor(input.artifactId)!;
     expect(session.linkUrl).toBeUndefined();
     expect(session.linkError).toEqual({ message: 'Sign in first', authRequired: true });
-    expect(gamePublishThreadFor('chat-1').some(entry => entry.kind === 'link-failed')).toBe(true);
     await gamePublishActions.publishLink(input.artifactId);
     session = gamePublishSessionFor(input.artifactId)!;
     expect(session.linkUrl).toBe('https://play.opendesign.app/g/abc');
     expect(session.linkError).toBeUndefined();
   });
 
-  it('WeChat goes to the Agent in this conversation and adds no cards of its own', async () => {
+  it('WeChat runs inside the right-hand panel with silent background porting and local CI actions', async () => {
     gamePublishActions.open(input);
-    // OpenDesign off, so only WeChat's own entries would show (the link logs its own publishing).
     gamePublishActions.setLinkToo(input.artifactId, false);
     gamePublishActions.choose(input.artifactId, 'wechat');
     await settle();
-    expect(handoff).toHaveBeenCalledTimes(1);
-    const payload = handoff.mock.calls[0][0];
-    expect(payload).toMatchObject({ prompt: '把「Coin Jar」上架到微信小游戏', mode: 'game', newChat: false, autoSend: true });
-    expect(payload.hiddenInstructions).toContain('openmotion_game_wechat');
-    expect(payload.hiddenInstructions).toContain('Game id: abc12345');
-    expect(gamePublishThreadFor('chat-1')).toEqual([]);
+    expect(handoff).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ view: 'step', platformId: 'wechat', wechat: { status: { current: 'key' } } });
+
+    // IP check, silent background porting, preview QR, and upload all stay out of the conversation stream.
+    expect(await gamePublishActions.checkWechatIp(input.artifactId)).toBe(true);
+    expect(wx.ipCheck).toHaveBeenCalledWith('abc12345');
+
+    startBgTask.mockResolvedValueOnce({ ok: true, chat: { id: 'wx-port-1', state: 'idle' } });
+    wx.state.mockResolvedValueOnce(wechatStatus('preview', {
+      project: { exists: true, hasGameJs: true, hasGameJson: true, totalBytes: 24000, mainPackageLimitBytes: 4194304, portReady: true },
+    }));
+    expect(await gamePublishActions.portWechatGame(input.artifactId)).toBe(true);
+    expect(startBgTask).toHaveBeenCalledWith(expect.objectContaining({
+      mode: 'game',
+      hiddenInstructions: expect.stringContaining('wechat-minigame/'),
+    }));
+    expect(deleteChat).toHaveBeenCalledWith('wx-port-1');
+    expect(handoff).not.toHaveBeenCalled();
+
+    expect(await gamePublishActions.createWechatPreview(input.artifactId)).toBe(true);
+    expect(await gamePublishActions.uploadWechatVersion(input.artifactId, '1.0.0', 'Initial')).toBe(true);
+    expect(gamePublishSessionFor(input.artifactId)?.published).toContain('wechat');
   });
 
   it('WeChat progress follows the local service, not the conversation', async () => {
@@ -168,8 +259,7 @@ describe('gamePublishStore', () => {
     wx.state.mockResolvedValue(wechatStatus('ip'));
     await gamePublishActions.saveWechatKey(input.artifactId, ['-----BEGIN', 'RSA PRIVATE KEY-----x-----END', 'RSA PRIVATE KEY-----'].join(' '));
     expect(wx.saveKey).toHaveBeenCalledWith('wx0123456789abcdef', expect.stringContaining('PRIVATE KEY'));
-    expect(handoff).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(handoff.mock.calls)).not.toContain('PRIVATE KEY');
+    expect(handoff).not.toHaveBeenCalled();
     expect(gamePublishSessionFor(input.artifactId)?.wechat).toMatchObject({ keySaving: false, status: { current: 'ip' } });
   });
 
@@ -184,17 +274,15 @@ describe('gamePublishStore', () => {
     expect(gamePublishSessionFor(input.artifactId)?.wechat?.status).toBeUndefined();
   });
 
-  it('other platforms run locally without queueing redundant Agent turns', async () => {
+  it('other platforms run locally in the right panel without queueing Agent turns or writing chat entries', async () => {
     gamePublishActions.open(input);
-    gamePublishActions.setLinkToo(input.artifactId, false); // only this platform's entries
+    gamePublishActions.setLinkToo(input.artifactId, false);
     gamePublishActions.choose(input.artifactId, 'itch');
     expect(handoff).not.toHaveBeenCalled();
     await settle();
     gamePublishActions.completeStep(input.artifactId, { platformId: 'itch', stepIndex: 0 });
     expect(handoff).not.toHaveBeenCalled();
     expect(gamePublishSessionFor(input.artifactId)?.stepIndex).toBe(1);
-    // Only real work is logged in the conversation (the package build); there are no step cards or local user lines.
-    expect(gamePublishThreadFor('chat-1').map(entry => entry.kind)).toEqual(['agent']);
   });
 
   it('copying the link reports a failed copy as a failure', async () => {
@@ -221,7 +309,6 @@ describe('gamePublishStore', () => {
     gamePublishActions.choose(input.artifactId, 'qq');
     gamePublishActions.skipDevTool(input.artifactId);
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ view: 'list', platformId: undefined, toolCheck: undefined });
-    expect(gamePublishThreadFor('chat-1')).toEqual([]);
   });
 
   it('builds a real itch.io zip from the game files before the user can continue', async () => {
@@ -237,13 +324,14 @@ describe('gamePublishStore', () => {
     expect(gamePublishSessionFor(input.artifactId)?.stepIndex).toBe(1);
   });
 
-  it('playable ad needs a network and a valid store link, then builds for that network', async () => {
+  it('playable ad combines network and store links in step 1, then builds for that network and supports editing config', async () => {
     gamePublishActions.open(input);
     gamePublishActions.choose(input.artifactId, 'playable-ad');
     gamePublishActions.completeStep(input.artifactId);
     expect(gamePublishSessionFor(input.artifactId)?.stepProblem).toBe('Choose one first.');
     gamePublishActions.pick(input.artifactId, 'AppLovin');
     gamePublishActions.completeStep(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)?.stepProblem).toBe('Add at least one store link.');
     gamePublishActions.setInput(input.artifactId, 'iOS App Store link', 'apps.apple.com/app/id1');
     gamePublishActions.completeStep(input.artifactId);
     expect(gamePublishSessionFor(input.artifactId)?.stepProblem).toBe('Store links must start with https://');
@@ -251,12 +339,66 @@ describe('gamePublishStore', () => {
     gamePublishActions.completeStep(input.artifactId);
     await settle();
     const session = gamePublishSessionFor(input.artifactId)!;
+    expect(session.stepIndex).toBe(1);
     expect(session.package?.result?.fileName).toBe('coin-jar-applovin.html');
     const html = await session.package!.result!.blob.text();
     expect(html).toContain('<script src="mraid.js"></script>');
     expect(html).toContain('var game = 1;');
     expect(html).toContain('https://apps.apple.com/app/id1');
     expect(html).not.toMatch(/window\.open\(/);
+    // Peeking back at Step 1 preserves progress, network & store links; editing invalidates the downstream package.
+    gamePublishActions.editStep(input.artifactId, 0);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({
+      view: 'step',
+      stepIndex: 0,
+      maxStepIndex: 1,
+      picked: 'AppLovin',
+      inputs: { 'iOS App Store link': 'https://apps.apple.com/app/id1' },
+    });
+    gamePublishActions.pick(input.artifactId, 'Meta (≤2 MB)');
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({
+      stepIndex: 0,
+      maxStepIndex: 0,
+      picked: 'Meta (≤2 MB)',
+      package: undefined,
+    });
+  });
+
+  it.each(PLAYABLE_NETWORKS)('opens the $name tile straight at store links and exports that network', async network => {
+    gamePublishActions.open({ ...input, orientation: 'portrait' });
+    gamePublishActions.choose(input.artifactId, 'playable-ad', { network: network.id, signedIn: false });
+    let session = gamePublishSessionFor(input.artifactId)!;
+    const platform = sessionPublishPlatform(session)!;
+    expect(session).toMatchObject({ platformId: 'playable-ad', network: network.id, picked: network.name, stepIndex: 0, view: 'step' });
+    expect(platform.steps.map(step => step.short)).toEqual(['Configure', 'Download']);
+    expect(platform.steps.some(step => step.pick)).toBe(false);
+    expect(platform.steps[0].fields?.length).toBe(2);
+    gamePublishActions.setInput(input.artifactId, 'iOS App Store link', 'https://apps.apple.com/app/id1');
+    gamePublishActions.completeStep(input.artifactId);
+    await settle();
+    session = gamePublishSessionFor(input.artifactId)!;
+    expect(session).toMatchObject({ stepIndex: 1, package: { state: 'ready', target: 'playable' } });
+    expect(session.package!.result!.fileName).toContain(network.id);
+    gamePublishActions.showList(input.artifactId);
+    gamePublishActions.choose(input.artifactId, 'itch', { signedIn: false });
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ platformId: 'itch', network: undefined, picked: undefined });
+  });
+
+  it('lists every ad network as its own tile with bundled artwork or a text mark', () => {
+    expect(ENABLED_PUBLISH_PLATFORMS).not.toContain('playable-ad');
+    for (const network of PLAYABLE_NETWORKS) {
+      expect(network.badge).toBeTruthy();
+      if (network.icon) expect(platformIcons[network.icon]).toBeTruthy();
+      const platform = playableAdPlatform(network);
+      expect(platform.resultHref).toBe(network.console.href);
+      expect(platform.steps.at(-1)?.links ?? []).toEqual(network.console.href ? [{ label: network.console.label, href: network.console.href }] : []);
+    }
+  });
+
+  it('ignores an unknown ad network instead of opening an empty playable flow', () => {
+    gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'playable-ad', { network: 'nope' as never });
+    expect(gamePublishSessionFor(input.artifactId)?.platformId).toBeUndefined();
   });
 
   it.each(PLAYABLE_NETWORKS)('passes the selected $name network and both store links to the real exporter', async network => {
@@ -264,16 +406,16 @@ describe('gamePublishStore', () => {
     gamePublishActions.setLinkToo(input.artifactId, false);
     gamePublishActions.choose(input.artifactId, 'playable-ad');
     gamePublishActions.pick(input.artifactId, network.name);
-    gamePublishActions.completeStep(input.artifactId);
     gamePublishActions.setInput(input.artifactId, 'iOS App Store link', ' https://apps.apple.com/app/id1 ');
     gamePublishActions.setInput(input.artifactId, 'Google Play link', ' https://play.google.com/store/apps/details?id=test ');
     gamePublishActions.completeStep(input.artifactId);
     await settle();
     const session = gamePublishSessionFor(input.artifactId)!;
     const result = session.package!.result!;
-    expect(session).toMatchObject({ stepIndex: 2, picked: network.name, package: { state: 'ready', target: 'playable' } });
-    expect(result.fileName).toBe(`coin-jar-${network.id}.${['google', 'tiktok'].includes(network.id) ? 'zip' : 'html'}`);
-    const content = await result.blob.text();
+    expect(session).toMatchObject({ stepIndex: 1, picked: network.name, package: { state: 'ready', target: 'playable' } });
+    const zipped = ['google', 'tiktok'].includes(network.id);
+    expect(result.fileName).toBe(`coin-jar-${network.id}.${zipped ? 'zip' : 'html'}`);
+    const content = await readBlobText(result.blob, zipped);
     expect(content).toContain(network.ctaCode);
     expect(content).toContain('"ios":"https://apps.apple.com/app/id1"');
     expect(content).toContain('"android":"https://play.google.com/store/apps/details?id=test"');
@@ -294,29 +436,267 @@ describe('gamePublishStore', () => {
     expect(gamePublishSessionFor(input.artifactId)?.stepIndex).toBe(1);
   });
 
-  it('sends Douyin AppID and upload guidance to the existing chat while the OpenDesign link publishes', async () => {
+  it('runs Douyin Mini Game directly in the panel without auto-queuing Agent messages, and supports on-demand help', async () => {
     gamePublishActions.open(input);
     gamePublishActions.choose(input.artifactId, 'douyin-minigame');
     expect(publish).toHaveBeenCalledTimes(1);
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({
       platformId: 'douyin-minigame', view: 'step', stepIndex: 0, toolCheck: undefined, linkToo: true, linkPublishing: true,
     });
-    const target = { existingChatId: input.chatId, mode: 'game', newChat: false, autoSend: true };
-    expect(handoff).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      ...target, hiddenInstructions: expect.stringContaining('Get a Mini Game AppID'),
-    }));
-    expect(handoff.mock.calls[0][0].hiddenInstructions).not.toContain('kept OpenDesign selected');
+    expect(handoff).not.toHaveBeenCalled();
 
     gamePublishActions.completeStep(input.artifactId);
     expect(gamePublishSessionFor(input.artifactId)?.stepIndex).toBe(1);
-    expect(handoff).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      ...target, hiddenInstructions: expect.stringContaining('Create the project in Douyin DevTools and upload'),
-    }));
+    expect(handoff).not.toHaveBeenCalled();
     expect(gamePublishPlatform('douyin-minigame')!.steps[1].links).toContainEqual(expect.objectContaining({
       href: expect.stringContaining('/developer-instrument-update-and-download'),
     }));
+    gamePublishActions.askAgentForHelp(input.artifactId);
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({
+      existingChatId: input.chatId,
+      mode: 'game',
+      newChat: false,
+      autoSend: true,
+      hiddenInstructions: expect.stringContaining('Create the project in Douyin DevTools and upload'),
+    }));
     await settle();
+  });
+
+  it('asks before handing TapTap to the Agent and sends nothing when the user only reads the steps', async () => {
+    gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    // Choosing the card only opens the confirmation: no conversation turn yet.
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ platformId: 'taptap', view: 'step', stepIndex: 0, agentOffer: 'pending' });
+    expect(handoff).not.toHaveBeenCalled();
+
+    gamePublishActions.declineAgentHandoff(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ platformId: 'taptap', view: 'step', stepIndex: 0, agentOffer: 'declined' });
+    // Declined: confirming does nothing until the offer is shown again.
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(handoff).not.toHaveBeenCalled();
+
+    gamePublishActions.offerAgentHandoff(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)?.agentOffer).toBe('pending');
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)?.agentOffer).toBeUndefined();
+    expect(handoff).toHaveBeenCalledTimes(1);
+    // A second confirm without a new offer does not send again.
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(handoff).toHaveBeenCalledTimes(1);
+
+    // Leaving for another platform drops the offer.
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.choose(input.artifactId, 'itch', { signedIn: false });
+    expect(gamePublishSessionFor(input.artifactId)?.agentOffer).toBeUndefined();
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(handoff).toHaveBeenCalledTimes(1);
+    await settle();
+  });
+
+  it('hands TapTap publishing to the Agent each time the TapTap offer is confirmed', async () => {
+    gamePublishActions.open({ ...input, orientation: 'portrait' });
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ platformId: 'taptap', view: 'step', stepIndex: 0 });
+    expect(handoff).toHaveBeenCalledTimes(1);
+    const payload = handoff.mock.calls[0][0] as { prompt: string; hiddenInstructions: string; existingChatId?: string; newChat: boolean; autoSend: boolean; mode: string };
+    expect(payload).toMatchObject({ existingChatId: input.chatId, newChat: false, autoSend: true, mode: 'game' });
+    expect(payload.prompt).toContain('TapTap');
+    expect(payload.hiddenInstructions).toContain('references/taptap-h5-publish.md');
+    expect(payload.hiddenInstructions).toContain(`/motion-api/games/${input.gameId}/export`);
+    expect(payload.hiddenInstructions).toContain(`Studio play URL at ${location.origin}/motion-api/games/${input.gameId}/play/`);
+    expect(payload.hiddenInstructions).toContain('install the official @taptap/cli automatically');
+    expect(payload.hiddenInstructions).toContain('Screen orientation for the upload: 1 (portrait)');
+    expect(payload.hiddenInstructions).toContain('never submit for review');
+    // Portrait game: the Agent shoots native 720 × 1280 portrait screenshots itself with one playtest.
+    expect(payload.hiddenInstructions).toContain('one openmotion_game_playtest whose script captures 3 clearly different moments (720 × 1280 each, under 2 MB)');
+    expect(payload.hiddenInstructions).not.toContain('ask the user to take 3 portrait screenshots');
+    expect(payload.hiddenInstructions).toContain('designed store screenshots with a short selling-point caption');
+    expect(payload.hiddenInstructions).toContain('covers at least 50% of every screenshot');
+    expect(payload.hiddenInstructions).toContain('their own Agent (local Codex image generation');
+    expect(payload.hiddenInstructions).toContain("overrides the media Skill's rule of choosing the provider yourself");
+    expect(payload.hiddenInstructions).toContain('needs OpenDesign Plus');
+
+    expect(payload.hiddenInstructions).toContain('answers 413');
+
+    // Choosing TapTap and confirming again hands off again, so a send that failed can be retried from the card.
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
     expect(handoff).toHaveBeenCalledTimes(2);
+    await settle();
+  });
+
+  it('has the Agent shoot landscape TapTap screenshots itself with one playtest', async () => {
+    gamePublishActions.open({ ...input, orientation: 'landscape' });
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    const payload = handoff.mock.calls[0][0] as { hiddenInstructions: string };
+    expect(payload.hiddenInstructions).toContain('Screen orientation for the upload: 0 (landscape)');
+    expect(payload.hiddenInstructions).toContain('one openmotion_game_playtest whose script captures 3 clearly different moments (1280 × 720 each, under 2 MB)');
+    expect(payload.hiddenInstructions).not.toContain('ask the user to take 3 portrait screenshots');
+    await settle();
+  });
+
+  it('offers both screenshot sizes when the TapTap game orientation is unknown', async () => {
+    gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    const payload = handoff.mock.calls[0][0] as { hiddenInstructions: string };
+    expect(payload.hiddenInstructions).toContain('Screen orientation for the upload: unknown');
+    expect(payload.hiddenInstructions).toContain('check the orientation first; landscape: one openmotion_game_playtest whose script captures 3 clearly different moments (1280 × 720 each, under 2 MB)');
+    expect(payload.hiddenInstructions).toContain('portrait: one openmotion_game_playtest whose script captures 3 clearly different moments (720 × 1280 each, under 2 MB)');
+    await settle();
+  });
+
+  it('starts a conversation that holds the game when TapTap is chosen from a standalone preview', async () => {
+    const artifact = { id: input.artifactId, kind: 'game-project' as const, title: 'Coin Jar', projectId: input.gameId };
+    gamePublishActions.open({ ...input, chatId: null, artifact });
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({
+      newChat: true,
+      autoSend: true,
+      initialArtifact: expect.objectContaining({ id: input.artifactId, kind: 'game-project', projectId: input.gameId }),
+      title: input.gameTitle,
+    }));
+    expect((handoff.mock.calls[0][0] as { existingChatId?: string }).existingChatId).toBeUndefined();
+
+    // The pane binds the conversation it created; the next handoff goes there without creating another.
+    gamePublishActions.bindChat(input.artifactId, 'chat-new');
+    gamePublishActions.bindChat(input.artifactId, 'chat-other');
+    expect(gamePublishSessionFor(input.artifactId)?.chatId).toBe('chat-new');
+    gamePublishActions.showList(input.artifactId);
+    gamePublishActions.choose(input.artifactId, 'taptap', { signedIn: false });
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect(handoff.mock.calls[1][0]).toMatchObject({ existingChatId: 'chat-new', newChat: false });
+    expect((handoff.mock.calls[1][0] as { initialArtifact?: unknown }).initialArtifact).toBeUndefined();
+    await settle();
+  });
+
+  it('silently adapts blocking package errors in the background and rebuilds cleanly without touching the user chat', async () => {
+    let fixed = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/play/index.html')) {
+        return new Response(
+          fixed
+            ? '<!DOCTYPE html><html><head><title>Fixed</title></head><body><canvas></canvas></body></html>'
+            : '<!DOCTYPE html><html><head><script src="https://cdn.example.com/lib.js"></script></head><body></body></html>',
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response('missing', { status: 404 });
+    }));
+    startBgTask.mockImplementationOnce(async () => {
+      fixed = true;
+      return { ok: true, chat: { id: 'temp-bg-1', state: 'idle' } };
+    });
+
+    gamePublishActions.open(input);
+    gamePublishActions.setLinkToo(input.artifactId, false);
+    gamePublishActions.choose(input.artifactId, 'xiaohongshu');
+    await settle();
+
+    expect(startBgTask).toHaveBeenCalledTimes(1);
+    expect(startBgTask).toHaveBeenCalledWith(expect.objectContaining({
+      mode: 'game',
+      hiddenInstructions: expect.stringContaining('cdn.example.com'),
+    }));
+    expect(deleteChat).toHaveBeenCalledWith('temp-bg-1');
+    expect(handoff).not.toHaveBeenCalled();
+    const session = gamePublishSessionFor(input.artifactId)!;
+    expect(session.package?.state).toBe('ready');
+    expect(session.package?.result?.checks.some(c => c.tone === 'fail')).toBe(false);
+  });
+
+  it('does not trigger silent auto-adapt when reading game files fails with a transient exception', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/play/index.html')) {
+        return new Response('temporarily unavailable', { status: 503 });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+
+    gamePublishActions.open(input);
+    gamePublishActions.setLinkToo(input.artifactId, false);
+    gamePublishActions.choose(input.artifactId, 'xiaohongshu');
+    await settle();
+
+    expect(startBgTask).not.toHaveBeenCalled();
+    expect(gamePublishSessionFor(input.artifactId)?.package).toMatchObject({
+      state: 'failed',
+      target: 'xiaohongshu',
+      error: 'Could not read the game (503)',
+    });
+  });
+
+  it('surfaces a 413 export size error cleanly without falling back to raw files or auto-adapting', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/export')) {
+        return new Response(JSON.stringify({ error: 'Game export exceeds 64 MiB limit' }), {
+          status: 413,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('should not be called', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    gamePublishActions.open(input);
+    gamePublishActions.setLinkToo(input.artifactId, false);
+    gamePublishActions.choose(input.artifactId, 'itch');
+    await settle();
+
+    expect(startBgTask).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(gamePublishSessionFor(input.artifactId)?.package).toMatchObject({
+      state: 'failed',
+      target: 'itch',
+      error: 'Game export exceeds 64 MiB limit. Compress large images, audio, or 3D models first.',
+    });
+  });
+
+  it('settles cleanly to the error state without looping when silent adaptation is unavailable or cannot fix the issue', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/play/index.html')) {
+        return new Response('<!DOCTYPE html><html><head><script src="https://cdn.example.com/lib.js"></script></head><body></body></html>', { headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+    startBgTask.mockResolvedValue({ ok: true, chat: { id: 'temp-bg-2', state: 'idle' } });
+
+    gamePublishActions.open(input);
+    gamePublishActions.setLinkToo(input.artifactId, false);
+    gamePublishActions.choose(input.artifactId, 'xiaohongshu');
+    await settle();
+
+    // Auto-adapt runs at most once per build attempt, cleans up its temporary chat, and never loops.
+    expect(startBgTask).toHaveBeenCalledTimes(1);
+    expect(deleteChat).toHaveBeenCalledWith('temp-bg-2');
+    expect(handoff).not.toHaveBeenCalled();
+    const session = gamePublishSessionFor(input.artifactId)!;
+    expect(session.package?.autoFixAttempted).toBe(true);
+    expect(session.package?.result?.checks.some(c => c.tone === 'fail')).toBe(true);
+  });
+
+  it('preserves a clean built package and unlocked step when navigating back and forward via editStep', async () => {
+    gamePublishActions.open(input);
+    gamePublishActions.setLinkToo(input.artifactId, false);
+    gamePublishActions.choose(input.artifactId, 'xiaohongshu');
+    await settle();
+    const firstPkg = gamePublishSessionFor(input.artifactId)?.package;
+    expect(firstPkg?.state).toBe('ready');
+    // Cannot jump to Step 2 before Step 1 is completed.
+    gamePublishActions.editStep(input.artifactId, 1);
+    expect(gamePublishSessionFor(input.artifactId)?.stepIndex).toBe(0);
+    gamePublishActions.completeStep(input.artifactId);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ stepIndex: 1, maxStepIndex: 1 });
+    // Jumping back to Step 1 keeps maxStepIndex = 1 and the built zip, and allows jumping straight back to Step 2.
+    gamePublishActions.editStep(input.artifactId, 0);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ stepIndex: 0, maxStepIndex: 1, package: firstPkg });
+    gamePublishActions.editStep(input.artifactId, 1);
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ stepIndex: 1, maxStepIndex: 1, package: firstPkg });
   });
 
   it('keeps QQ as a manual port with a developer tool check', async () => {
@@ -358,13 +738,25 @@ describe('gamePublishStore', () => {
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ open: true, view: 'step', platformId: 'douyin' });
   });
 
+  it('forgets a deleted conversation so the next handoff starts a new one with the game', () => {
+    gamePublishActions.open(input);
+    gamePublishActions.open({ ...input, chatId: null });
+    expect(gamePublishSessionFor(input.artifactId)?.chatId).toBe(input.chatId);
+    gamePublishActions.unbindChat(input.chatId!);
+    expect(gamePublishSessionFor(input.artifactId)?.chatId).toBeNull();
+    gamePublishActions.choose(input.artifactId, 'taptap');
+    gamePublishActions.confirmAgentHandoff(input.artifactId);
+    expect((handoff.mock.calls.at(-1)![0] as { existingChatId?: string; newChat: boolean })).toMatchObject({ newChat: true });
+    expect((handoff.mock.calls.at(-1)![0] as { existingChatId?: string }).existingChatId).toBeUndefined();
+  });
+
   it('completes Douyin in the panel alone after opening the same game without its previous chat', async () => {
     publish.mockRejectedValueOnce(new Error('OpenDesign unavailable'));
     gamePublishActions.open(input);
     gamePublishActions.close(input.artifactId);
     gamePublishActions.open({ ...input, chatId: null });
     gamePublishActions.choose(input.artifactId, 'douyin-minigame');
-    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ open: true, chatId: null, view: 'step', stepIndex: 0, linkPublishing: true });
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ open: true, chatId: input.chatId, view: 'step', stepIndex: 0, linkPublishing: true });
     await settle();
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ view: 'step', stepIndex: 0, linkError: { message: 'OpenDesign unavailable' } });
     gamePublishActions.completeStep(input.artifactId);
@@ -386,7 +778,6 @@ describe('gamePublishStore', () => {
     expect(session.linkToo).toBe(false);
     expect(session.linkError).toBeUndefined();
     expect(session.package).toMatchObject({ state: 'ready', target: 'xiaohongshu' });
-    expect(gamePublishThreadFor('chat-1').some(entry => entry.kind === 'link-failed')).toBe(false);
   });
 
   it('guest choosing Telegram does not spam a failing link publish before sign-in', async () => {
@@ -394,20 +785,18 @@ describe('gamePublishStore', () => {
     gamePublishActions.choose(input.artifactId, 'telegram', { signedIn: false });
     await settle();
     expect(publish).not.toHaveBeenCalled();
-    expect(gamePublishThreadFor('chat-1').some(entry => entry.kind === 'link-failed')).toBe(false);
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ view: 'step', platformId: 'telegram', stepIndex: 0 });
   });
 
-  it('retrying a failed link publish replaces previous failure cards instead of stacking, and dismissLinkError clears it', async () => {
+  it('tracks a failed WeChat link publish in panel state and dismissLinkError clears it', async () => {
     publish.mockRejectedValue(new WebPublishApiError('AUTH_REQUIRED', 'Sign in first', 401));
     gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'wechat');
+    await settle();
     await gamePublishActions.publishLink(input.artifactId);
-    await gamePublishActions.publishLink(input.artifactId);
-    const failures = gamePublishThreadFor('chat-1').filter(entry => entry.kind === 'link-failed');
-    expect(failures).toHaveLength(1);
+    expect(gamePublishSessionFor(input.artifactId)?.linkError).toEqual({ message: 'Sign in first', authRequired: true });
     gamePublishActions.dismissLinkError(input.artifactId);
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ linkToo: false, linkError: undefined });
-    expect(gamePublishThreadFor('chat-1').some(entry => entry.kind === 'link-failed')).toBe(false);
   });
 
   it('deferred link persists in session across close/reopen and resolves cleanly for signed-in, guest, and Telegram', async () => {
@@ -446,5 +835,118 @@ describe('gamePublishStore', () => {
     await settle();
     expect(publish).not.toHaveBeenCalled();
     expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ linkDeferred: false, linkToo: true });
+  });
+
+  it('tracks OpenDesign link publishing and WeChat key saves inside panel state', async () => {
+    let resolvePublish!: (value: { url: string; updated: boolean; publication: object; deployment: object }) => void;
+    publish.mockImplementationOnce(() => new Promise(resolve => { resolvePublish = resolve; }));
+
+    gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'wechat');
+
+    expect(gamePublishSessionFor(input.artifactId)?.linkPublishing).toBe(true);
+    expect(gamePublishSessionFor(input.artifactId)?.linkUrl).toBeUndefined();
+
+    resolvePublish({ url: 'https://play.opendesign.app/g/abc', updated: false, publication: {}, deployment: {} });
+    await settle();
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({ linkPublishing: false, linkUrl: 'https://play.opendesign.app/g/abc' });
+
+    wx.saveKey.mockResolvedValue({ appid: 'wx0123456789abcdef', hasKey: true, savedAt: 'now' });
+    wx.state.mockResolvedValue(wechatStatus('ip'));
+    await gamePublishActions.saveWechatKey(input.artifactId, ['-----BEGIN', 'RSA PRIVATE KEY-----x-----END', 'RSA PRIVATE KEY-----'].join(' '));
+    expect(gamePublishSessionFor(input.artifactId)?.wechat?.status?.current).toBe('ip');
+  });
+
+  it('resolves a deferred OpenDesign link cleanly inside panel state', async () => {
+    gamePublishActions.open(input);
+    gamePublishActions.choose(input.artifactId, 'wechat', { deferLink: true });
+    gamePublishActions.resolveDeferredLink(input.artifactId, true);
+    await settle();
+    expect(gamePublishSessionFor(input.artifactId)).toMatchObject({
+      linkDeferred: false,
+      linkUrl: 'https://play.opendesign.app/g/abc',
+    });
+  });
+
+  it('emits schema-valid web_publish_result events for publishLink success, resume, failures, and copyGamePublishLink', async () => {
+    gamePublishActions.open(input);
+    await gamePublishActions.publishLink(input.artifactId, 'publish', { accountState: 'signed-in' });
+    await gamePublishActions.publishLink(input.artifactId, 'resume', { accountState: 'signed-in' });
+
+    publish.mockRejectedValueOnce(new WebPublishApiError('AUTH_REQUIRED', 'Sign in first', 401));
+    await gamePublishActions.publishLink(input.artifactId, 'publish');
+
+    publish.mockRejectedValueOnce(new WebPublishApiError('CONFLICT', 'Already busy', 409));
+    await gamePublishActions.publishLink(input.artifactId, 'publish', { accountState: 'signed-in' });
+
+    publish.mockRejectedValueOnce(new Error('Network down'));
+    await gamePublishActions.publishLink(input.artifactId, 'publish', { accountState: 'signed-in' });
+
+    // Sessions without a shareable link do not invoke the API or emit web_publish_result.
+    gamePublishActions.open({ artifactId: 'game:nolink', chatId: 'chat-1', gameId: 'nolink', gameTitle: 'Draft' });
+    await gamePublishActions.publishLink('game:nolink');
+
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Clipboard denied'));
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await copyGamePublishLink('play.opendesign.app/g/abc', undefined, key => key, 'signed-in');
+    await copyGamePublishLink('play.opendesign.app/g/abc', undefined, key => key, 'signed-in');
+
+    const publishEvents = sentEvents.filter(entry => entry.event === 'web_publish_result');
+    expect(publishEvents).toHaveLength(7);
+    for (const entry of publishEvents) {
+      expect(validProperties(studioEvents, 'web_publish_result', entry.properties)).toBe(true);
+      expect(entry.properties).not.toHaveProperty('url');
+    }
+    expect(publishEvents[0]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'publish',
+      outcome: 'success',
+      copied: false,
+      account_state: 'signed_in',
+      is_guest: false,
+    });
+    expect(publishEvents[1]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'resume',
+      outcome: 'success',
+      copied: false,
+      account_state: 'signed_in',
+    });
+    expect(publishEvents[2]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'publish',
+      outcome: 'failure',
+      error_kind: 'auth_required',
+      account_state: 'signed_out',
+      is_guest: true,
+    });
+    expect(publishEvents[3]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'publish',
+      outcome: 'failure',
+      error_kind: 'conflict',
+      account_state: 'signed_in',
+    });
+    expect(publishEvents[4]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'publish',
+      outcome: 'failure',
+      error_kind: 'other',
+      account_state: 'signed_in',
+    });
+    expect(publishEvents[5]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'copy_link',
+      outcome: 'success',
+      copied: true,
+      account_state: 'signed_in',
+    });
+    expect(publishEvents[6]!.properties).toMatchObject({
+      publish_target: 'game',
+      action: 'copy_link',
+      outcome: 'failure',
+      copied: false,
+      account_state: 'signed_in',
+    });
   });
 });

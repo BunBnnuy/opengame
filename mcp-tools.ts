@@ -19,6 +19,7 @@ import { creationModes, creationMode } from './shared/session.ts';
 import { sessionPath } from './shared/workspace-url.ts';
 import type { OmTracking } from './shared/tracking.ts';
 import { gatewayFor } from './gateway/service.ts';
+import { busyQueueGuidanceForJob } from './gateway/media-use.ts';
 import type { GenerateInput } from './shared/gateway.ts';
 import { editorHeaders } from './editor-runtime.ts';
 
@@ -45,8 +46,8 @@ export const tools = [
     inputSchema: { ...empty, properties: { modality: mediaKind, model: { type: ['string', 'null'] } }, required: ['modality', 'model'] }, annotations: { ...writes, idempotentHint: true } },
   { name: 'openmotion_register_model', title: 'OpenMotion · Register Model', description: 'Register a provider model missing from the catalogue, with its exact endpoint ID, output modality, mode and optional provider-native defaults. Uses the existing Atlas or fal adapter; registration is not proof of remote availability.',
     inputSchema: { ...empty, properties: { provider: { enum: ['atlascloud', 'fal'] }, modelId: { type: 'string' }, label: { type: 'string' }, modality: mediaKind, mode: { type: 'string', description: 'e.g. text-to-image, image-to-video, text-to-speech' }, defaults: modelParameters }, required: ['provider', 'modelId', 'label', 'modality', 'mode'] }, annotations: { ...writes, idempotentHint: true } },
-  { name: 'openmotion_generate_asset', title: 'OpenMotion · Generate Asset', description: 'Queue image, video or audio generation via the shared Model Gateway. Uses the selected local Codex login or configured paid provider. Returns queued, not a finished asset. Poll openmotion_get_generation; only completed assets may be composed into a video. Files are imported under assets/generated in the project captured at submission. Does not edit a composition. Supply an idempotencyKey to avoid duplicate paid requests.',
-    inputSchema: { ...empty, properties: { modality: mediaKind, prompt: { type: 'string', minLength: 1, maxLength: 20000 }, model: { type: 'string', description: 'Gateway model key from openmotion_list_models; omit to use default route' }, projectId: { type: 'string' }, referenceAsset: { type: 'string', description: 'Optional project-relative PNG/JPEG/WebP under 2 MiB for OpenDesign account/Cloud, or under 20 MB for other local adapters, to edit. Requires a model with supportsImageReference (local Codex, or an OpenDesign account image model that supports editing). Snapshotted when queued; does not modify the original.' }, parameters: modelParameters, idempotencyKey: { type: 'string', maxLength: 100 }, usage: { type: 'object', properties: { compositionId: { type: 'string' }, elementId: { type: 'string' }, property: { type: 'string' } }, additionalProperties: false } }, required: ['modality', 'prompt'] }, annotations: { ...writes, openWorldHint: true } },
+  { name: 'openmotion_generate_asset', title: 'OpenMotion · Generate Asset', description: 'Queue image, video or audio generation via the shared Model Gateway. Uses the selected local Codex login or configured paid provider. Returns queued, not a finished asset. Poll openmotion_get_generation; only completed assets may be composed into a video. Files are imported under assets/generated in the project captured at submission. Does not edit a composition. Supply a new unique idempotencyKey for each distinct generation and reuse it only on an identical retry.',
+    inputSchema: { ...empty, properties: { modality: mediaKind, prompt: { type: 'string', minLength: 1, maxLength: 20000 }, model: { type: 'string', description: 'Gateway model key from openmotion_list_models; omit to use default route' }, projectId: { type: 'string' }, referenceAsset: { type: 'string', description: 'Optional project-relative PNG/JPEG/WebP up to 30 MiB for OpenDesign account/Cloud (automatically adapted for upload when needed), or under 20 MB for other local adapters, to edit. Requires a model with supportsImageReference (local Codex, or an OpenDesign account image model that supports editing). Snapshotted when queued; does not modify the original.' }, parameters: modelParameters, idempotencyKey: { type: 'string', maxLength: 100, description: 'Unique key per distinct generation; reuse only when retrying the exact same inputs.' }, usage: { type: 'object', properties: { compositionId: { type: 'string' }, elementId: { type: 'string' }, property: { type: 'string' } }, additionalProperties: false } }, required: ['modality', 'prompt'] }, annotations: { ...writes, openWorldHint: true } },
   { name: 'openmotion_get_generation', title: 'OpenMotion · Get Generation', description: 'Read one generation job. completed includes real imported asset paths, MIME types and sizes. Failed/cancelled jobs are not resubmitted automatically. Use the returned projectId and assets[].path when authoring native compositions.', inputSchema: { ...empty, properties: { jobId: { type: 'string' } }, required: ['jobId'] }, annotations: reads },
   { name: 'openmotion_list_generations', title: 'OpenMotion · List Generations', description: 'List the most recent 50 generation jobs, optionally scoped to a project.', inputSchema: { ...empty, properties: { projectId: { type: 'string' } } }, annotations: reads },
   { name: 'openmotion_cancel_generation', title: 'OpenMotion · Cancel Generation', description: 'Cancel a pending or running generation. Stops local execution and import; requests fal cancellation when supported. Remote provider work/charges may still complete.', inputSchema: { ...empty, properties: { jobId: { type: 'string' } }, required: ['jobId'] }, annotations: { ...writes, idempotentHint: true, openWorldHint: true } },
@@ -138,9 +139,13 @@ export async function callTool(name: string, args: Record<string, unknown> = {},
   if (name === 'motion_register_model') return gateway.registerModel(args);
   if (name === 'motion_generate_asset') {
     await openPreview(store);
-    return { job: await gateway.submit({ ...args, projectId: args.projectId ?? store.projectId } as GenerateInput) };
+    const job = await gateway.submit({ ...args, projectId: args.projectId ?? store.projectId } as GenerateInput);
+    return { job, ...busyQueueGuidanceForJob(job, Date.now(), gateway.effectiveNextAttemptAt(job)) };
   }
-  if (name === 'motion_get_generation') return { job: await gateway.getJob(args.jobId) };
+  if (name === 'motion_get_generation') {
+    const job = await gateway.getJob(args.jobId);
+    return { job, ...busyQueueGuidanceForJob(job, Date.now(), gateway.effectiveNextAttemptAt(job)) };
+  }
   if (name === 'motion_list_generations') {
     if (args.projectId !== undefined && typeof args.projectId !== 'string') throw new Error('Invalid projectId');
     return { jobs: (await gateway.listJobs(args.projectId as string | undefined)).slice(0, 50) };

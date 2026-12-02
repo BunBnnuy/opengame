@@ -2,9 +2,68 @@
 
 # 3D Assets, Rigging & Motion (Three.js + GLB)
 
-Use for 3D characters, vehicles, props, environments, and animation in Three.js. Pair with [game-stylization.md](game-stylization.md) for cohesive lighting, textures, and skyboxes.
+**Scope:** Mandatory on `realtime-3d` before asset planning. Self-contained 3D owner — do not bulk-read other reference sections. Author modular 3D ESM in **one cohesive `openmotion_game_write_files` batch** (skip starter `logic.js` and `simulate`), expose `{ selfId: 'player-1', players: { 'player-1': { connected: true, x, y, z } }, phase }` in `window.__omGame.getState()`, and verify controls + `burst` + win/loss/restart in **one consolidated `openmotion_game_playtest` call**.
 
-## 1. Non-Negotiable 3D Humanoid & Kinematics Contract (Read First)
+## 1. Vendored 3D Runtime Kits (Zero-CDN, Scaffolded on `style: "3d"` — Use First)
+
+**Default to these bundled ESM helpers in `./vendor/` instead of hand-writing sky/water shaders, PBR defaults, particle pools, triangle collision, or camera shake** (unused modules are excluded when unimported). **Skip calling `openmotion_game_read_file` on `vendor/*.js` (`VisualKit.js` is ~98 KB and `VfxKit.js` is ~65 KB; only inspect a specific helper if debugging an unusual export); copy the exact exports and wiring below directly:**
+
+- **Scene, PBR materials, water, sky & GLB normalization (`./vendor/VisualKit.js`) — use on every 3D scene:**
+  ```js
+  import {
+    MaterialPreset, ForwardAxis, createMaterial, createRoundedBox,
+    createSunLight, createFillLight, createSkyGradient, createWaterSurface,
+    createDistantRange, createCloudLayer, createContactShadow, prepareModel,
+  } from './vendor/VisualKit.js';
+
+  scene.add(createSkyGradient({ sunDirection: [0.3, 0.25, -1] }));
+  scene.add(createDistantRange({ radius: 75 }), createCloudLayer({ count: 10 }));
+  scene.add(createSunLight({ radius: 32 }), createFillLight({ intensity: 0.45 }));
+  const stoneMat = createMaterial(MaterialPreset.STONE, { color: 0x9b7a5e });
+  const pillar = createRoundedBox({ width: 1.4, height: 5.5, depth: 1.4, radius: 0.08, material: stoneMat });
+  const pool = createWaterSurface({ size: [10, 10], quality: 'standard' }); // tick with pool.userData.update(dt) & addRipple(x, z, strength)
+  prepareModel(importedGltf.scene, { height: 1.8, ground: true, forwardAxis: ForwardAxis.POSITIVE_Z });
+  ```
+- **Pooled single-draw-call combat VFX & trails (`./vendor/VfxKit.js`) — use instead of per-particle `THREE.Sprite` arrays or ad-hoc shaders:**
+  ```js
+  import { createVfxDirector, VfxPreset, TrailRibbon, BeamEffect } from './vendor/VfxKit.js';
+
+  const vfx = createVfxDirector({
+    presets: {
+      sparks: VfxPreset.BULLET_IMPACT, slash: VfxPreset.MELEE_IMPACT,
+      smoke: VfxPreset.IMPACT_DUST, block: VfxPreset.BLOCK_SPARK, ring: VfxPreset.SHOCK_RING,
+    },
+  });
+  scene.add(vfx.container);
+  const trail = new TrailRibbon({ segments: 18, width: 0.35, color: 0x7ce8ff });
+  scene.add(trail.object3D);
+  // On hit: vfx.play('sparks', { position: [x, y, z], count: 14 });
+  // Each frame: vfx.update(dt, camera); trail.push(bladeTipVec3, camera);
+  ```
+- **Camera occlusion & reduced-motion hit feel (`./vendor/GameFeel.js`) — works even when gameplay runs in `logic.js`:**
+  ```js
+  import { FeedbackController, CameraRig } from './vendor/GameFeel.js';
+
+  const feedback = new FeedbackController();
+  const camRig = new CameraRig(camera, {
+    offset: new THREE.Vector3(0, 4.2, 6.8), focusOffset: new THREE.Vector3(0, 1.3, 0),
+    response: 9, fov: 52, occlusionTargets: solidObstacles, clearance: 0.35,
+  });
+  // On confirmed hit: feedback.trigger({ strength: 0.16, duration: 0.18, fovKick: 3.2 });
+  // Each frame: const pulse = feedback.update(dt); camRig.update(dt, heroPosVec3, { ...pulse, reducedMotion: feedback.reducedMotion });
+  // On pause: feedback.setSuspended(true); camRig.clear();
+  ```
+- **3D world collision & tangential wall sliding (`./vendor/CollisionProbe.js`) — default for `realtime-3d` games without a pure-Node `logic.js` VM** (also supports `InstancedMesh` and `resolveEntityId(obj)`):
+  ```js
+  import { CollisionProbe } from './vendor/CollisionProbe.js';
+
+  const probe = new CollisionProbe({ targets: solidWorldMeshes, radius: 0.45, stepHeight: 0.35 });
+  const { move, blocked } = probe.resolveMove(actorPosVec3, desiredDeltaVec3); // smooth tangential slide
+  const ground = probe.sampleGround(actorPosVec3); // { hit, height, normal, object }
+  const hit = probe.hitscan(originVec3, dirVec3);  // { hit, point, normal, distance, entityId }
+  ```
+
+## 2. Non-Negotiable 3D Humanoid & Kinematics Contract
 
 Passing `style: "3d"` scaffolds `./vendor/HumanoidRigController.js` alongside Three.js (`GLTFLoader.js`, `SkeletonUtils.js`, `BufferGeometryUtils.js`). **Use it for every rigged humanoid actor** instead of hand-writing bone resets, raw `Math.hypot` walk toggles, or ad-hoc arm IK:
 
@@ -29,7 +88,7 @@ rig.update(dt, optionalAimOverlayOrNull);                // persistent Quaternio
 4. **Real bone sockets & reach-safe overlays:** Mount handheld weapons onto real `RightHand` / `LeftHand` bones via `rig.attachToBone(...)` and let the hand bone drive weapon swing orientation naturally (avoid overwriting weapon world quaternions every frame). Reserve manual IK (`rightHand`/`leftHand`) for light aim/reach overlays inside `rig.metrics.*.maxReach` — drive full-body swings, hit reactions, and defeat falls with real clips (`playOnce(..., { holdEnd: true })` for defeat) rather than stacking extreme spine/root pitch bends.
 5. **Report kinematics telemetry & run a motion burst in playtest:** Expose `kinematics: { hero: heroRig.getTelemetry(), boss: bossRig.getTelemetry() }` inside `window.__omGame.getStats()` (checked automatically by `openmotion_game_playtest`: `walkZeroFlips <= 1`, `maxBoneRadPerSec <= 22`, `maxYawRadPerSec <= 18`, `overExtendedIkCount / frames <= 0.35`) and capture a 3–4 frame `{ type: "burst", count: 4, intervalMs: 100, label: "strike" }` sequence during real movement/combat into the contact sheet.
 
-## 2. Screen-Dominance 3D Asset Budget
+## 3. Screen-Dominance 3D Asset Budget
 
 Check live capability discovery (`openmotion_capability_discover` `modality:"3d"`) first, then allocate 3D budget strictly by **Screen-Dominance × Gameplay-Focus**:
 
@@ -43,20 +102,20 @@ Check live capability discovery (`openmotion_capability_discover` `modality:"3d"
 | :---: | :--- | :--- | :--- |
 | **1** | **Rigged & animated GLB** (`3d-asset` `operation:"rig_retarget"` + `retarget`, or user/CC0 `.glb`) | Humanoid heroes, bosses, NPCs | `rig_retarget` chains up to 3 paid tasks (base → Mixamo rig → clip); reuse `rigTaskId` via 1-step `retarget` for additional clips. Drive via `HumanoidRigController.js` |
 | **2** | **Static PBR GLB** (`3d-asset` `image_to_model` / `text_to_model`, `rigPreset:"none"`) | Rigid objects: vehicles, weapons, instanced props/landmarks | Prefer `image_to_model` from 1 isolated concept. Never pass `quad:true` (returns FBX). Never use for articulated humanoids |
-| **3** | **Procedural PBR Three.js + 2D textures/skybox** | Arenas, terrain, modular architecture, non-humanoid rigs ([procedural](game-procedural-animation.md)) | Note: `3d-world` (`worldlabs-atlas`) is a multi-step pipeline (`atlasTextToImage` → `atlasGenerate` → `splats2Mesh` `.glb`; no runtime `.spz` renderer) — do not rely on a single `3d-world` call alone |
+| **3** | **Procedural PBR Three.js + 2D textures/skybox** | Arenas, terrain, modular architecture, non-humanoid rigs | Note: `3d-world` (`worldlabs-atlas`) is a multi-step pipeline (`atlasTextToImage` → `atlasGenerate` → `splats2Mesh` `.glb`; no runtime `.spz` renderer) — do not rely on a single `3d-world` call alone |
 | **4** | **Bundled CC0 fallback** (`templates/game-kits/characters/Mage.glb`, `Knight.glb`) | Stylized fantasy humanoids when live `3d-asset` is unavailable | Keep `LICENSE-KayKit.txt`; retint materials and attach props via `HumanoidRigController.js` |
 
 **Timeout recovery & URLs:** On MCP timeout for `3d-asset`/`3d-world`, re-invoke `openmotion_capability_run` with the **identical `requestId` and arguments** to resume from the saved checkpoint without re-billing. Embed completed/imported GLBs by their literal `/motion-api/assets/<assetId>/versions/<versionId>/media` URL (never base64).
 
-## 3. Pre-Integration GLB Gate & Payload Discipline
+## 4. Pre-Integration GLB Gate & Payload Discipline
 
 Inspect `version.result.glb` / `version.result.boneNames` (or run `node scripts/game-glb-inspect.mjs <file.glb>`):
 - **Scale, grounding & `alphaMode: BLEND`:** Check `bounds`, `minY`, `boneNames`, and `materials.blendMaterials` (`HumanoidRigController.js` grounds feet to `y = 0`, orients `+Z`, and hardens misflagged opaque `BLEND` materials automatically).
 - **Textures, not triangles, dominate size:** AI-generated GLBs are ~90% embedded PNG/JPEG bytes. `web_publish` and `exportZip` automatically transcode embedded GLB textures to **`EXT_texture_webp`** while preserving geometry, skins, and clips (`vendor/GLTFLoader.js` decodes natively). Avoid worker-based Draco decoders (CSP sets `worker-src 'none'`). Archive raw masters in `assets-raw/`.
 
-## 4. Lighting, Shaders & Performance Craft
+## 5. Lighting, Shaders & Performance Craft
 
-- **Style-matched lighting & rear readability:** Match directional key, hemisphere fill (keep `HemisphereLight <= 0.35` in moody/night arenas so shadows hold depth), skybox/IBL (`PMREMGenerator`), rim light, and fog to `design/style.md`. Use `ACESFilmicToneMapping` + `SRGBColorSpace` on color/emissive maps only. In third-person cameras where the hero is viewed from behind, give the hero clear rear silhouette landmarks and a subtle rim/back fill so rear geometry stays legible.
+- **Style-matched lighting & rear readability:** Match directional key, hemisphere fill (keep `HemisphereLight <= 0.35` in moody/night arenas so shadows hold depth), skybox/IBL (`PMREMGenerator`), rim light, and fog to your visual palette. Use `ACESFilmicToneMapping` + `SRGBColorSpace` on color/emissive maps only. In third-person cameras where the hero is viewed from behind, give the hero clear rear silhouette landmarks and a subtle rim/back fill so rear geometry stays legible.
 - **GLSL `NaN` firewall & combat VFX:** On Metal/ANGLE WebGL2, `pow(<=0.0, k)` or reversed `smoothstep(hi, lo, x)` creates `NaN` black squares under `HalfFloatType` bloom. Always clamp `pow(max(0.001, base), k)` and sanitize float bloom taps. For melee/action VFX, prefer multi-segment additive ribbon trails, circular radial sparks (`if (dot(c, c) > 1.0) discard;`, `fog: false`), brief hit-stop (`50–75 ms`), and damped camera feedback.
-- **Camera & pacing safety:** Smooth both camera position and `lookAt` target, use `shortestAngleDelta(cur, tgt)` for turns, call `camera.updateMatrixWorld()` before projecting HUD markers, hold lock-on yaw when fighters cross at very close range (`d < 1.8m`), and clamp `dt <= 1/30`.
+- **Camera & pacing safety:** Smooth both camera position and `lookAt` target, keep third-person chase cameras clear of walls/arches/rocks (via `CameraRig` obstacle clearance or corridor bounds clamping so near-plane geometry never occludes the hero), use `shortestAngleDelta(cur, tgt)` for turns, call `camera.updateMatrixWorld()` before projecting HUD markers, hold lock-on yaw when fighters cross at very close range (`d < 1.8m`), and clamp `dt <= 1/30`.
 - **Budget & rejection valve:** Merge static geometry (`BufferGeometryUtils.mergeGeometries`), use `InstancedMesh` for repeated props (never merge skinned meshes), cap DPR `<= 1.5`, target `<= 120` draw calls / `<= 150k` triangles (report real pre-postprocess counts in `getStats()`), and discard/replace any external or generated mesh that reads blurry or fused in live captures.

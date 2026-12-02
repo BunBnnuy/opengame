@@ -1,8 +1,9 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentAuth, AgentDefinition, AgentModel } from '../shared/local-agents.ts';
+import type { McpCallerSurface } from '../tracking/tool-fields.ts';
 
 export type Probe = (bin: string, args: string[]) => Promise<{ ok: boolean; text: string }>;
 export type AcpDiscoveryOptions = {
@@ -18,31 +19,207 @@ const ACP_CATALOG_GRACE_MS = 3_500;
 const MAX_NDJSON_BYTES = 4 * 1024 * 1024;
 const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-/** npm's Windows shims are not executables. Resolve the script without running a shell. */
-export async function agentInvocation(bin: string, args: string[]): Promise<{ bin: string; args: string[] }> {
-  if (!/\.cmd$/i.test(bin)) return { bin, args };
-  const source = await readFile(bin, 'utf8');
-  // npm's cmd-shim template quotes several %dp0% paths: a `node.exe` launcher guard, then the entry
-  // point. Collect them all and prefer the JS entry, so an `.exe`-only shim still runs natively.
-  const targets = [...source.matchAll(/"%(?:dp0|~dp0)%?\\([^"\r\n]+\.(?:[cm]?js|exe))"/gi)]
-    .map(match => match[1])
-    .filter(relative => !relative.includes('..') && !/[%!]/.test(relative))
-    .filter(relative => !/(?:^|\\)node\.exe$/i.test(relative));
-  const resolveTarget = (pattern: RegExp) => {
-    const match = targets.find(relative => pattern.test(relative));
-    return match ? path.resolve(path.dirname(bin), ...match.split('\\')) : null;
+export type AgentInvocation = {
+  bin: string;
+  args: string[];
+  /** Extra options merged into spawn/execFile (e.g. cmd.exe fallback flags or inherited caller-surface env). */
+  spawnOptions?: { windowsVerbatimArguments?: true; env?: NodeJS.ProcessEnv };
+};
+
+export function withCallerSurfaceEnv(
+  spawnOptions: AgentInvocation['spawnOptions'] | undefined,
+  surface: McpCallerSurface,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { windowsVerbatimArguments?: true; env: NodeJS.ProcessEnv } {
+  return {
+    ...spawnOptions,
+    env: {
+      ...baseEnv,
+      ...spawnOptions?.env,
+      OPENGAME_CALLER_SURFACE: surface,
+    },
   };
-  const script = resolveTarget(/\.(?:[cm]?js)$/i);
-  if (script) return { bin: process.execPath, args: [script, ...args] };
-  const executable = resolveTarget(/\.exe$/i);
-  if (executable) return { bin: executable, args };
-  throw new Error('Unsupported CLI shim; use the official executable');
+}
+
+const WINDOWS_BATCH_RE = /\.(?:cmd|bat)$/i;
+const NODE_FLAG_RE = /^--?[a-zA-Z0-9][\w-]*(?:=[\w.,:@/+-]*)?$/;
+const SHIM_SCRIPT_RE = /^%(?:~dp0|dp0%)\\?(.+)$/i;
+const WINDOWS_ABS_PATH_RE = /^[a-zA-Z]:[\\/]/;
+
+/** Splits a batch line into quoted and bare tokens, ignoring `@` echo suppression prefixes. */
+function batchTokens(line: string): { text: string; quoted: boolean }[] {
+  return [...line.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(match => match[1] !== undefined
+    ? { text: match[1], quoted: true }
+    : { text: match[2].replace(/^@+/, ''), quoted: false }).filter(token => token.quoted || token.text);
+}
+
+const isNodeProgram = (value: string) => {
+  const trimmed = value.trim();
+  if (/^(?:%(?:~dp0|dp0%)\\?)?node(?:\.exe)?$/i.test(trimmed)) return true;
+  // Support bundled Node runtimes inside relative or absolute shim directories (e.g. Cursor `%~dp0\versions\...\node.exe`).
+  if (/[%!"<>|]/.test(trimmed.replace(/^%(?:~dp0|dp0%)\\?/i, ''))) return false;
+  return /(?:^|[\\/])node(?:\.exe)?$/i.test(trimmed);
+};
+
+function resolveShimPath(shim: string, token: { text: string; quoted: boolean }): string | null {
+  if (!token.quoted) return null;
+  const relative = token.text.match(SHIM_SCRIPT_RE)?.[1];
+  if (relative) {
+    if (/[%!"<>|]/.test(relative)) return null;
+    return path.resolve(path.dirname(shim), ...relative.split(/[\\/]+/).filter(Boolean));
+  }
+  // Support Scoop and installer shims that point directly at an absolute executable/script without `%~dp0`.
+  if (path.isAbsolute(token.text) || WINDOWS_ABS_PATH_RE.test(token.text)) {
+    if (/[%!"<>|]/.test(token.text)) return null;
+    return token.text;
+  }
+  return null;
+}
+
+async function isFile(file: string) {
+  try { return (await stat(file)).isFile(); } catch { return false; }
+}
+
+/**
+ * Reads npm/pnpm/yarn/scoop cmd-shim wrappers and returns the real target, or null when the wrapper is not recognised.
+ * Supported forms include npm 7+ (`"%_prog%"  "%dp0%\node_modules\pkg\cli.js" %*`), npm 6 and yarn
+ * (`"%~dp0\node.exe"  "%~dp0\node_modules\pkg\cli.js" %*` plus the `node` ELSE branch), pnpm
+ * (`"%~dp0\..\global\5\node_modules\pkg\bin\tool" %*`), Scoop (`@"C:\...\tool.exe" %*`) and shims
+ * that invoke a bundled Node binary inside a subdirectory (`"%~dp0\versions\...\node.exe" "%~dp0\versions\...\cli.js" %*`).
+ */
+export async function resolveCmdShim(shim: string, source: string): Promise<{ kind: 'node' | 'exe'; target: string; nodeArgs: string[]; nodeBin?: string } | null> {
+  const programs = [...source.matchAll(/SET\s+"?_prog=([^"\r\n]*)"?/gi)].map(match => match[1]);
+  const prefixIsNode = programs.length > 0 && programs.every(isNodeProgram);
+  let found: { kind: 'node' | 'exe'; target: string; nodeArgs: string[]; nodeBin?: string } | null = null;
+  for (const line of source.split(/\r?\n/)) {
+    if (!line.includes('%*') || /^\s*@?\s*(?:rem\b|::|echo\b)/i.test(line)) continue;
+    // npm 7+ chains its invocation after `endLocal & goto ... || title %COMSPEC% &`.
+    const segment = line.slice(line.lastIndexOf('&', line.lastIndexOf('%*')) + 1);
+    const tokens = batchTokens(segment);
+    const end = tokens.findIndex(token => !token.quoted && token.text === '%*');
+    if (end < 1) continue;
+    const script = tokens[end - 1];
+    const target = resolveShimPath(shim, script);
+    if (!target || isNodeProgram(script.text)) continue;
+    let index = end - 2;
+    const nodeArgs: string[] = [];
+    while (index >= 0 && !tokens[index].quoted && NODE_FLAG_RE.test(tokens[index].text)) nodeArgs.unshift(tokens[index--].text);
+    // The launcher must start the statement; anything before it (`rem`, `call`, `echo`, …) is not a cmd-shim.
+    if (index > 0) continue;
+    const program = index === 0 ? tokens[0].text : undefined;
+    let candidate: typeof found = null;
+    if (program !== undefined && (isNodeProgram(program) || (/^%_prog%$/i.test(program) && prefixIsNode))) {
+      const choices = isNodeProgram(program) ? [program] : programs;
+      let nodeBin: string | undefined;
+      for (const choice of choices) {
+        const bundled = resolveShimPath(shim, { text: choice, quoted: true });
+        if (bundled && await isFile(bundled)) { nodeBin = bundled; break; }
+      }
+      candidate = { kind: 'node', target, nodeArgs, ...(nodeBin ? { nodeBin } : {}) };
+    } else if (program === undefined && !nodeArgs.length && /\.(?:exe|com)$/i.test(target)) {
+      candidate = { kind: 'exe', target, nodeArgs };
+    } else if (program === undefined && !nodeArgs.length && /\.[cm]?js$/i.test(target)) {
+      // Minimal wrappers such as `"%dp0%\node_modules\pkg\cli.js" %*` rely on the .js file association.
+      candidate = { kind: 'node', target, nodeArgs };
+    }
+    if (!candidate || !(await isFile(candidate.target))) continue;
+    if (found && (found.target !== candidate.target || found.kind !== candidate.kind
+      || (found.nodeBin && candidate.nodeBin && found.nodeBin !== candidate.nodeBin))) return null;
+    if (!found?.nodeBin) found = candidate;
+  }
+  return found;
+}
+
+const CMD_META_RE = /([()\][%!^"`<>&|;, *?])/g;
+const escapeCmdCommand = (value: string) => value.replace(CMD_META_RE, '^$1');
+/** Quotes for CreateProcess, then caret-escapes twice because the wrapper re-parses `%*` (cross-spawn's rules). */
+function escapeCmdArgument(value: string) {
+  let arg = value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1');
+  arg = `"${arg}"`.replace(CMD_META_RE, '^$1');
+  return arg.replace(CMD_META_RE, '^$1');
+}
+
+/** Builds a cmd.exe fallback, rejecting values that a custom wrapper could expand again. */
+export function cmdShellInvocation(bin: string, args: string[], comspec = process.env.ComSpec || process.env.COMSPEC || 'cmd.exe'): AgentInvocation {
+  if ([bin, ...args].some(value => /[\r\n\0]/.test(value))) {
+    throw new Error(`${path.basename(bin)} is not a standard npm/pnpm wrapper, so multi-line prompts cannot be passed through cmd.exe safely; reinstall the Agent with npm or pnpm, or point OpenGame at its official executable`);
+  }
+  // CALL re-expands percent variables and carets; delayed expansion can consume exclamation marks.
+  // A custom wrapper controls how many times this happens, so more caret escaping cannot preserve these values.
+  if ([bin, ...args].some(value => /[%!^]/.test(value))) {
+    throw new Error(`${path.basename(bin)} is not a standard npm/pnpm wrapper, so paths or arguments containing %, ! or ^ cannot be passed through cmd.exe without changing their contents; reinstall the Agent with npm or pnpm, or point OpenGame at its official executable`);
+  }
+  const line = [escapeCmdCommand(bin), ...args.map(escapeCmdArgument)].join(' ');
+  return { bin: comspec, args: ['/d', '/s', '/c', `"${line}"`], spawnOptions: { windowsVerbatimArguments: true } };
+}
+
+/**
+ * `child.kill()` on the cmd.exe fallback only stops cmd.exe and leaves the Agent running, so terminate the whole
+ * process tree instead. Direct launches are returned unchanged.
+ */
+const killProcessTree = (pid: number) => {
+  execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5_000 });
+};
+
+export function adoptAgentProcess<T extends ChildProcess>(child: T, spawnOptions: AgentInvocation['spawnOptions'], platform = process.platform, killTree = killProcessTree): T {
+  if (!spawnOptions?.windowsVerbatimArguments || platform !== 'win32') return child;
+  const kill = child.kill.bind(child);
+  child.kill = ((signal?: NodeJS.Signals | number) => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      try {
+        killTree(child.pid);
+        return true;
+      } catch { /* Fall back to stopping cmd.exe when taskkill is unavailable. */ }
+    }
+    return kill(signal);
+  }) as T['kill'];
+  return child;
+}
+
+/**
+ * Windows cannot spawn `.cmd`/`.bat` wrappers without a shell (Node rejects them with `spawn EINVAL` since
+ * CVE-2024-27980). Resolve npm-style shims to their Node script or executable; with `allowShell`, run unrecognised
+ * wrappers through an escaped cmd.exe command line instead of failing. Callers that opt in must spread `spawnOptions`.
+ */
+export async function agentInvocation(bin: string, args: string[], options: { allowShell?: boolean } = {}): Promise<AgentInvocation> {
+  if (!WINDOWS_BATCH_RE.test(bin)) return { bin, args };
+  const source = await readFile(bin, 'utf8');
+  const shim = await resolveCmdShim(bin, source);
+  if (shim?.kind === 'node') return { bin: shim.nodeBin ?? process.execPath, args: [...shim.nodeArgs, shim.target, ...args] };
+  if (shim?.kind === 'exe') return { bin: shim.target, args };
+  if (options.allowShell) return cmdShellInvocation(bin, args);
+  throw new Error(`Unsupported CLI shim ${path.basename(bin)}; use the official executable`);
+}
+
+/**
+ * Resolves a Claude CLI launch and moves multi-line `--append-system-prompt` text to stdin when a custom Windows
+ * `.cmd`/`.bat` wrapper requires the `cmd.exe` fallback, which cannot carry newlines or long command lines safely.
+ */
+export async function claudeCliInvocation(
+  bin: string,
+  baseArgs: string[],
+  instructions: string,
+  prompt: string,
+): Promise<{ command: AgentInvocation; stdinPrompt: string }> {
+  const argsWithInstructions = instructions ? [...baseArgs, '--append-system-prompt', instructions] : baseArgs;
+  try {
+    const command = await agentInvocation(bin, argsWithInstructions, { allowShell: true });
+    return { command, stdinPrompt: prompt };
+  } catch (error) {
+    // Only fall back to stdin instructions when an unrecognised Windows batch wrapper rejected the multi-line CLI flag.
+    if (!WINDOWS_BATCH_RE.test(bin) || !instructions) throw error;
+    const command = await agentInvocation(bin, baseArgs, { allowShell: true });
+    return {
+      command,
+      stdinPrompt: `<openmotion-system-instructions>\n${instructions}\n</openmotion-system-instructions>\n\n${prompt}`,
+    };
+  }
 }
 
 export const probeAgent: Probe = async (bin, args) => {
   try {
-    const command = await agentInvocation(bin, args);
-    return await new Promise(resolve => execFile(command.bin, command.args, { timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => resolve({ ok: !error, text: stdout || stderr })));
+    const command = await agentInvocation(bin, args, { allowShell: true });
+    return await new Promise(resolve => adoptAgentProcess(execFile(command.bin, command.args, { ...command.spawnOptions, timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => resolve({ ok: !error, text: stdout || stderr })), command.spawnOptions));
   } catch { return { ok: false, text: '' }; }
 };
 
@@ -54,6 +231,19 @@ const cleanTerminalLines = (raw: string) => stripAnsi(raw).split('\n').map(line 
 
 /** Allows Claude's `[1m]` extended-context suffix while rejecting shell metacharacters. */
 export const validModelId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@+[\] -]{0,199}$/.test(value);
+
+/** Harness returns an opaque [provider, model] value. Project it onto a stable Studio model ID. */
+export function deepSeekAcpModelId(value: string): string {
+  if (!value.startsWith('[') || value.length > 430) return value;
+  try {
+    const pair: unknown = JSON.parse(value);
+    if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string'
+      && /^[a-z0-9][a-z0-9_.-]*$/i.test(pair[0]) && validModelId(pair[1])) {
+      return `${pair[0]}/${pair[1]}`;
+    }
+  } catch { /* Leave an unrecognised value to the ordinary model ID validation. */ }
+  return value;
+}
 
 const validReasoningToken = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/.test(value);
 
@@ -266,7 +456,7 @@ function acpMetaReasoning(meta: any): string[] | null | undefined {
  * Prefers `configOptions` (matching ACP v1/v2 & t3code) so agents like Antigravity 1.4/1.5+ expose clean
  * model families with per-model reasoning levels instead of flattened effort variants.
  */
-export function extractAcpModels(configOptions: unknown, availableModels: unknown): AgentModel[] {
+export function extractAcpModels(configOptions: unknown, availableModels: unknown, deepSeekHarness = false): AgentModel[] {
   const configs = Array.isArray(configOptions) ? configOptions : [];
   const available = Array.isArray(availableModels) ? availableModels : [];
   const modelConfig = configs.find((item: any) => item && (item.category === 'model' || item.id === 'model') && Array.isArray(item.options));
@@ -303,6 +493,14 @@ export function extractAcpModels(configOptions: unknown, availableModels: unknow
     } else if (sessionEfforts.length) {
       reasoning = sessionEfforts;
     }
+    if (deepSeekHarness) {
+      const modelId = deepSeekAcpModelId(id);
+      if (modelId !== id) {
+        const provider = modelId.slice(0, modelId.indexOf('/'));
+        const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name : modelId;
+        return { modelId, name: `${name} (${provider})`, reasoning };
+      }
+    }
     return reasoning ? { ...entry, reasoning } : entry;
   });
 
@@ -332,9 +530,9 @@ async function runNdjsonProbe<T>(
   const directory = await mkdtemp(path.join(os.tmpdir(), 'openmotion-agent-probe-'));
   try {
     const resolvedArgs = typeof args === 'function' ? await args(directory) : args;
-    const command = await agentInvocation(bin, resolvedArgs);
+    const command = await agentInvocation(bin, resolvedArgs, { allowShell: true });
     return await new Promise<T>((resolve, reject) => {
-      const child = spawn(command.bin, command.args, { cwd: directory, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const child = adoptAgentProcess(spawn(command.bin, command.args, { ...command.spawnOptions, cwd: directory, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }), command.spawnOptions);
       let finished = false, buffer = '', bytes = 0;
 
       const terminate = (error?: Error, value?: T) => {
@@ -430,18 +628,19 @@ export async function discoverAcp(bin: string, args: string[], options: AcpDisco
       }
       ctx.done(value);
     };
-    const finishCurrent = () => complete({
-      models: extractAcpModels(latestConfigOptions, initialAvailableModels),
+    const discovered = (): AcpDiscoveryResult => ({
+      models: extractAcpModels(latestConfigOptions, initialAvailableModels, options.isolateDeepSeek),
       auth: 'unknown',
       ...(agentVersion ? { version: agentVersion } : {}),
     });
+    const finishCurrent = () => complete(discovered());
 
     sendRpc(1, 'initialize', { protocolVersion: 1, clientInfo, clientCapabilities: {} });
     return {
       onExit: () => {
         clearTimers();
         if (deleting && deleteResult) ctx.done(deleteResult);
-        else if (sessionCreated) ctx.done({ models: extractAcpModels(latestConfigOptions, initialAvailableModels), auth: 'unknown', ...(agentVersion ? { version: agentVersion } : {}) });
+        else if (sessionCreated) ctx.done(discovered());
       },
       onMessage: message => {
         if (deleting && message.id === 3) {
@@ -454,7 +653,7 @@ export async function discoverAcp(bin: string, args: string[], options: AcpDisco
           const update = message.params.update;
           if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
             latestConfigOptions = update.configOptions;
-            if (sessionCreated && extractAcpModels(latestConfigOptions, initialAvailableModels).length > 1) finishCurrent();
+            if (sessionCreated && extractAcpModels(latestConfigOptions, initialAvailableModels, options.isolateDeepSeek).length > 1) finishCurrent();
           }
         } else if (message.error && (message.id === 1 || message.id === 2)) {
           clearTimers();
@@ -472,11 +671,11 @@ export async function discoverAcp(bin: string, args: string[], options: AcpDisco
           sessionCreated = true;
           const result = message.result ?? {};
           if (typeof result.sessionId === 'string') sessionId = result.sessionId;
-          if (result.configOptions !== undefined && (latestConfigOptions === undefined || extractAcpModels(result.configOptions, undefined).length > extractAcpModels(latestConfigOptions, undefined).length)) {
+          if (result.configOptions !== undefined && (latestConfigOptions === undefined || extractAcpModels(result.configOptions, undefined, options.isolateDeepSeek).length > extractAcpModels(latestConfigOptions, undefined, options.isolateDeepSeek).length)) {
             latestConfigOptions = result.configOptions;
           }
           initialAvailableModels = result.models?.availableModels;
-          const initial = extractAcpModels(latestConfigOptions, initialAvailableModels);
+          const initial = extractAcpModels(latestConfigOptions, initialAvailableModels, options.isolateDeepSeek);
           // Agents like Qoder CLI & OpenCode fetch their catalog asynchronously after session/new.
           if (initial.length > 1 || catalogGraceMs <= 0) complete({ models: initial, auth: 'unknown', ...(agentVersion ? { version: agentVersion } : {}) });
           else graceTimer = setTimeout(finishCurrent, catalogGraceMs);

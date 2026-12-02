@@ -11,9 +11,18 @@ import { StudioToastViewport } from '../components/StudioToastViewport';
 import { useToast } from '../hooks/useToast';
 import { useI18n } from '../i18n/I18n';
 import { rankSearchResults } from '../../../shared/fuzzy-search';
+import {
+  computeGridColumns,
+  DEFAULT_VIRTUALIZE_THRESHOLD,
+  useVirtualContainerMetrics,
+  useVirtualRows,
+} from '../hooks/useVirtualGridRows';
 import { designClient } from './designClient';
 import { ScaledPreviewThumb } from './ScaledPreviewThumb';
 import './design.css';
+
+const DESIGN_GRID_MIN_COL = 276;
+const DESIGN_GRID_GAP = 16;
 
 export function DesignProjectList({
   scenario,
@@ -38,6 +47,8 @@ export function DesignProjectList({
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; original: string; draft: string } | null>(null);
+  const [openActionsId, setOpenActionsId] = useState<string | null>(null);
+  const actionsHandle = useMemo(() => Popover.createHandle<DesignProject>(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -173,6 +184,118 @@ export function DesignProjectList({
     return ranked.slice(0, compact ? 6 : 200);
   }, [projects, query, filterScenario, scenario, compact, t]);
 
+  useEffect(() => {
+    if (trashed && openActionsId) {
+      actionsHandle.close();
+      setOpenActionsId(null);
+    }
+  }, [trashed, openActionsId, actionsHandle]);
+
+  useEffect(() => {
+    if (openActionsId && !filtered.some(p => p.id === openActionsId)) {
+      actionsHandle.close();
+      setOpenActionsId(null);
+    }
+  }, [filtered, openActionsId, actionsHandle]);
+
+  const shouldVirtualize = !compact && !loading && filtered.length > DEFAULT_VIRTUALIZE_THRESHOLD;
+  const virtualMetrics = useVirtualContainerMetrics(shouldVirtualize);
+  const columns = computeGridColumns(virtualMetrics.containerWidth, DESIGN_GRID_MIN_COL, DESIGN_GRID_GAP);
+  const rowCount = Math.ceil(filtered.length / columns);
+
+  const pinnedRowIndexes = useMemo(() => {
+    const indexes: number[] = [];
+    if (renaming?.id) {
+      const idx = filtered.findIndex(p => p.id === renaming.id);
+      if (idx >= 0) indexes.push(Math.floor(idx / columns));
+    }
+    if (openActionsId) {
+      const idx = filtered.findIndex(p => p.id === openActionsId);
+      if (idx >= 0) indexes.push(Math.floor(idx / columns));
+    }
+    return indexes;
+  }, [filtered, renaming?.id, openActionsId, columns]);
+
+  const estimateRowHeight = useCallback(() => {
+    const width = virtualMetrics.containerWidth > 0 ? virtualMetrics.containerWidth : DESIGN_GRID_MIN_COL;
+    const cardWidth = Math.max(DESIGN_GRID_MIN_COL, (width - (columns - 1) * DESIGN_GRID_GAP) / columns);
+    return Math.round(cardWidth * (10 / 16) + 112);
+  }, [virtualMetrics.containerWidth, columns]);
+
+  const getRowKey = useCallback(
+    (rowIndex: number) => filtered[rowIndex * columns]?.id ?? rowIndex,
+    [filtered, columns],
+  );
+
+  const virtualRows = useVirtualRows({
+    metrics: virtualMetrics,
+    rowCount,
+    estimateRowHeight,
+    getRowKey,
+    gap: DESIGN_GRID_GAP,
+    overscan: 3,
+    pinnedRowIndexes,
+    measureKey: `${columns}|${trashed ? 1 : 0}`,
+  });
+
+  const renderProjectCard = (project: DesignProject) => {
+    const scen = findDesignScenario(project.scenario);
+    const isEditingTitle = renaming?.id === project.id;
+    return (
+      <article key={project.id} className="om-design-card">
+        <ScaledPreviewThumb
+          src={designRoutes.raw(project.id, project.entry)}
+          title={project.title}
+          badge={scen ? t(scen.label) : project.scenario}
+        />
+        <div className="om-design-card-body">
+          {isEditingTitle ? (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                className="om-design-input"
+                style={{ flex: 1, minWidth: 0 }}
+                autoFocus
+                value={renaming.draft}
+                onChange={e => setRenaming({ ...renaming, draft: e.target.value })}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') void commitRename();
+                  if (e.key === 'Escape') setRenaming(null);
+                }}
+              />
+              <Button type="button" size="sm" variant="primary" onClick={() => void commitRename()}>{t('Save')}</Button>
+            </div>
+          ) : (
+            <strong className="om-design-card-title">{project.title}</strong>
+          )}
+          <span className="om-design-muted">{project.versionLabel ?? 'v1'} · {new Date(project.updatedAt).toLocaleDateString()}</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 'auto' }}>
+            {trashed ? (
+              <>
+                <Button type="button" size="sm" variant="secondary" onClick={() => void handleRestore(project)}>{t('Restore')}</Button>
+                <Button type="button" size="sm" variant="danger" onClick={() => void handleDelete(project)}>{t('Delete')}</Button>
+              </>
+            ) : (
+              <>
+                <Button type="button" size="sm" variant="primary" onClick={() => onOpen(project.id)}>{t('Open')}</Button>
+                <Popover.Trigger
+                  handle={actionsHandle}
+                  payload={project}
+                  render={
+                    <IconButton
+                      aria-label={t('Project actions')}
+                      data-project-id={project.id}
+                      icon={<RemixIcon name="more-line" size={16} />}
+                    />
+                  }
+                />
+              </>
+            )}
+          </div>
+        </div>
+      </article>
+    );
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {!compact && (
@@ -236,86 +359,146 @@ export function DesignProjectList({
             {trashed ? t('Trash is empty.') : t('No design projects yet. Create one, import an Open Design ZIP, or send a brief to your MCP Agent.')}
           </p>
         </div>
-      ) : (
-        <div className="om-design-grid">
-          {filtered.map(project => {
-            const scen = findDesignScenario(project.scenario);
-            const isEditingTitle = renaming?.id === project.id;
+      ) : virtualRows.virtualized ? (
+        <div
+          ref={virtualMetrics.containerRef}
+          className="om-design-grid-virtual"
+          style={{ height: virtualRows.totalSize }}
+        >
+          {virtualRows.virtualItems.map(virtualRow => {
+            const startIdx = virtualRow.index * columns;
+            const rowProjects = filtered.slice(startIdx, startIdx + columns);
             return (
-              <article key={project.id} className="om-design-card">
-                <ScaledPreviewThumb
-                  src={designRoutes.raw(project.id, project.entry)}
-                  title={project.title}
-                  badge={scen ? t(scen.label) : project.scenario}
-                />
-                <div className="om-design-card-body">
-                  {isEditingTitle ? (
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <input
-                        className="om-design-input"
-                        style={{ flex: 1, minWidth: 0 }}
-                        autoFocus
-                        value={renaming.draft}
-                        onChange={e => setRenaming({ ...renaming, draft: e.target.value })}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter') void commitRename();
-                          if (e.key === 'Escape') setRenaming(null);
-                        }}
-                      />
-                      <Button type="button" size="sm" variant="primary" onClick={() => void commitRename()}>{t('Save')}</Button>
-                    </div>
-                  ) : (
-                    <strong className="om-design-card-title">{project.title}</strong>
-                  )}
-                  <span className="om-design-muted">{project.versionLabel ?? 'v1'} · {new Date(project.updatedAt).toLocaleDateString()}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 'auto' }}>
-                    {trashed ? (
-                      <>
-                        <Button type="button" size="sm" variant="secondary" onClick={() => void handleRestore(project)}>{t('Restore')}</Button>
-                        <Button type="button" size="sm" variant="danger" onClick={() => void handleDelete(project)}>{t('Delete')}</Button>
-                      </>
-                    ) : (
-                      <>
-                        <Button type="button" size="sm" variant="primary" onClick={() => onOpen(project.id)}>{t('Open')}</Button>
-                        <Popover.Root modal={false}>
-                          <Popover.Trigger render={<IconButton aria-label={t('Project actions')} icon={<RemixIcon name="more-line" size={16} />} />} />
-                          <Popover.Portal>
-                            <Popover.Positioner side="bottom" align="end" sideOffset={6} className="z-150">
-                              <Popover.Popup className="om-design-popover" style={{ minWidth: 210 }}>
-                                <Button type="button" size="sm" variant="ghost" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name="edit-line" size={14} />}
-                                  onClick={() => setRenaming({ id: project.id, original: project.title, draft: project.title })}>
-                                  {t('Rename')}
-                                </Button>
-                                <Button type="button" size="sm" variant="ghost" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name="file-copy-line" size={14} />} onClick={() => void handleDuplicate(project)}>
-                                  {t('Duplicate')}
-                                </Button>
-                                <Button type="button" size="sm" variant="ghost" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name="download-2-line" size={14} />} onClick={() => void handleExport(project, 'open-design')}>
-                                  {t('Export for Open Design')}
-                                </Button>
-                                <Button type="button" size="sm" variant="ghost" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name="download-2-line" size={14} />} onClick={() => void handleExport(project, 'zip')}>
-                                  {t('Export ZIP')}
-                                </Button>
-                                {editors.slice(0, 3).map(ed => (
-                                  <Button key={ed.id} type="button" size="sm" variant="ghost" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name={ed.icon} size={14} />} onClick={() => void handleOpenIn(project, ed)}>
-                                    {t('Open in')} {ed.label}
-                                  </Button>
-                                ))}
-                                <Button type="button" size="sm" variant="danger" style={{ justifyContent: 'flex-start' }} icon={<RemixIcon name="delete-bin-line" size={14} />} onClick={() => void handleTrash(project)}>
-                                  {t('Move to Trash')}
-                                </Button>
-                              </Popover.Popup>
-                            </Popover.Positioner>
-                          </Popover.Portal>
-                        </Popover.Root>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </article>
+              <div
+                key={virtualRow.key}
+                ref={virtualRows.measureElement}
+                data-index={virtualRow.index}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  display: 'grid',
+                  gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+                  columnGap: DESIGN_GRID_GAP,
+                  transform: `translateY(${virtualRow.start - virtualRows.scrollMargin}px)`,
+                }}
+              >
+                {rowProjects.map(renderProjectCard)}
+              </div>
             );
           })}
         </div>
+      ) : (
+        <div ref={virtualMetrics.containerRef} className="om-design-grid">
+          {!virtualRows.pending && filtered.map(renderProjectCard)}
+        </div>
       )}
+      <Popover.Root
+        handle={actionsHandle}
+        modal={false}
+        onOpenChange={(nextOpen, details) => {
+          if (!nextOpen) {
+            setOpenActionsId(null);
+            return;
+          }
+          setOpenActionsId(details.trigger?.getAttribute('data-project-id') ?? null);
+        }}
+      >
+        {({ payload: project }) => (
+          <Popover.Portal>
+            <Popover.Positioner side="bottom" align="end" sideOffset={6} className="z-150">
+              <Popover.Popup className="om-design-popover" style={{ minWidth: 210 }}>
+                {!trashed && project && (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      style={{ justifyContent: 'flex-start' }}
+                      icon={<RemixIcon name="edit-line" size={14} />}
+                      onClick={() => {
+                        actionsHandle.close();
+                        setRenaming({ id: project.id, original: project.title, draft: project.title });
+                      }}
+                    >
+                      {t('Rename')}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      style={{ justifyContent: 'flex-start' }}
+                      icon={<RemixIcon name="file-copy-line" size={14} />}
+                      onClick={() => {
+                        actionsHandle.close();
+                        void handleDuplicate(project);
+                      }}
+                    >
+                      {t('Duplicate')}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      style={{ justifyContent: 'flex-start' }}
+                      icon={<RemixIcon name="download-2-line" size={14} />}
+                      onClick={() => {
+                        actionsHandle.close();
+                        void handleExport(project, 'open-design');
+                      }}
+                    >
+                      {t('Export for Open Design')}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      style={{ justifyContent: 'flex-start' }}
+                      icon={<RemixIcon name="download-2-line" size={14} />}
+                      onClick={() => {
+                        actionsHandle.close();
+                        void handleExport(project, 'zip');
+                      }}
+                    >
+                      {t('Export ZIP')}
+                    </Button>
+                    {editors.slice(0, 3).map(ed => (
+                      <Button
+                        key={ed.id}
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        style={{ justifyContent: 'flex-start' }}
+                        icon={<RemixIcon name={ed.icon} size={14} />}
+                        onClick={() => {
+                          actionsHandle.close();
+                          void handleOpenIn(project, ed);
+                        }}
+                      >
+                        {t('Open in')} {ed.label}
+                      </Button>
+                    ))}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      style={{ justifyContent: 'flex-start' }}
+                      icon={<RemixIcon name="delete-bin-line" size={14} />}
+                      onClick={() => {
+                        actionsHandle.close();
+                        void handleTrash(project);
+                      }}
+                    >
+                      {t('Move to Trash')}
+                    </Button>
+                  </>
+                )}
+              </Popover.Popup>
+            </Popover.Positioner>
+          </Popover.Portal>
+        )}
+      </Popover.Root>
       <StudioToastViewport {...toast} />
     </div>
   );

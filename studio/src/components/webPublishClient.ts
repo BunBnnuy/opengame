@@ -6,6 +6,7 @@ import {
   type WebPublishStatusResponse,
   type WebPublishTargetKind,
 } from '../../../shared/web-publish';
+import { normalizeWebPublicationRecord, normalizeWebPublishList, normalizeWebPublishStatus } from './webPublishStats';
 
 export class WebPublishApiError extends Error {
   readonly code: string;
@@ -19,14 +20,33 @@ export class WebPublishApiError extends Error {
   }
 }
 
+export type WebPublishErrorKind = 'auth_required' | 'conflict' | 'other';
+
+export function webPublishErrorKind(error: unknown): WebPublishErrorKind {
+  if (error instanceof WebPublishApiError) {
+    if (error.status === 401 || error.code === 'AUTH_REQUIRED') return 'auth_required';
+    if (error.status === 409) return 'conflict';
+  }
+  return 'other';
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new WebPublishApiError(
+      'NETWORK_ERROR',
+      'Could not reach the local OpenMotion service. Make sure the server is running and refresh the page.',
+      0,
+    );
+  }
   if (!res.ok) {
     let code = 'REQUEST_FAILED';
     let message = `Request failed (${res.status})`;
@@ -44,8 +64,18 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+function normalizePublicationPair<T extends { publication: WebPublicationRecord; deployment: WebPublicationRecord }>(res: T): T {
+  if (!res || typeof res !== 'object') return res;
+  return {
+    ...res,
+    publication: normalizeWebPublicationRecord(res.publication),
+    deployment: normalizeWebPublicationRecord(res.deployment),
+  };
+}
+
 export const webPublishClient = {
-  list: () => requestJson<WebPublishListResponse>(webPublishRoutes.list),
+  // Every response is normalized on the way in: the gateway relays cached records as stored on disk.
+  list: () => requestJson<WebPublishListResponse>(webPublishRoutes.list).then(normalizeWebPublishList),
 
   getStatus: (
     targetKind: WebPublishTargetKind,
@@ -60,7 +90,7 @@ export const webPublishClient = {
     if (options?.title) query.set('title', options.title);
     const suffix = query.toString();
     const base = webPublishRoutes.target(targetKind, targetId);
-    return requestJson<WebPublishStatusResponse>(suffix ? `${base}?${suffix}` : base);
+    return requestJson<WebPublishStatusResponse>(suffix ? `${base}?${suffix}` : base).then(normalizeWebPublishStatus);
   },
 
   publish: (
@@ -83,7 +113,7 @@ export const webPublishClient = {
     }>(webPublishRoutes.target(targetKind, targetId), {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    }).then(normalizePublicationPair),
 
   unpublish: (
     targetKind: WebPublishTargetKind,
@@ -96,5 +126,5 @@ export const webPublishClient = {
     }>(webPublishRoutes.target(targetKind, targetId), {
       method: 'DELETE',
       body: JSON.stringify(payload),
-    }),
+    }).then(normalizePublicationPair),
 };

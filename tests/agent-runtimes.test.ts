@@ -7,6 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { startAgentBridge } from '../gateway/agent-bridge.ts';
+import { executeRemoteServiceRun } from '../gateway/agent-service-adapter.ts';
+import { superAgentError } from '../tracking/tool-fields.ts';
 import {
   renderBridgeInstallPowerShellScript,
   renderBridgeInstallShellScript,
@@ -193,12 +195,28 @@ test('local bridge tokens hash securely on disk, execute Super Agent turns over 
           assert.equal(payload.result?.success, true);
           queueMicrotask(() => {
             void this.onMessage({
+              method: 'item/started',
+              params: { item: { id: 'b-msg-note', type: 'agentMessage', text: '', phase: 'commentary' } },
+            });
+            void this.onMessage({
+              method: 'item/agentMessage/delta',
+              params: { itemId: 'b-msg-note', delta: 'Opening bridge preview...' },
+            });
+            void this.onMessage({
+              method: 'item/completed',
+              params: { item: { id: 'b-msg-note', type: 'agentMessage', text: 'Opening bridge preview...', phase: 'commentary' } },
+            });
+            void this.onMessage({
+              method: 'item/started',
+              params: { item: { id: 'b-msg-1', type: 'agentMessage', text: '', phase: 'final_answer' } },
+            });
+            void this.onMessage({
               method: 'item/agentMessage/delta',
               params: { itemId: 'b-msg-1', delta: 'Executed via local bridge.' },
             });
             void this.onMessage({
               method: 'item/completed',
-              params: { item: { id: 'b-msg-1', type: 'agentMessage', text: 'Executed via local bridge.' } },
+              params: { item: { id: 'b-msg-1', type: 'agentMessage', text: 'Executed via local bridge.', phase: 'final_answer' } },
             });
             void this.onMessage({
               method: 'turn/completed',
@@ -286,7 +304,8 @@ test('local bridge tokens hash securely on disk, execute Super Agent turns over 
 
     assert.equal(finalChat.state, 'idle');
     assert.equal(finalChat.runtimeId, bridgeHandle.runtimeId);
-    assert.ok(finalChat.messages.some((m: any) => m.role === 'assistant' && m.text.includes('Executed via local bridge.')));
+    assert.ok(finalChat.messages.some((m: any) => m.role === 'assistant' && m.phase === 'commentary' && m.text.includes('Opening bridge preview...')));
+    assert.ok(finalChat.messages.some((m: any) => m.role === 'assistant' && m.phase === 'final_answer' && m.text.includes('Executed via local bridge.')));
     assert.ok(finalChat.artifacts.some((a: any) => a.kind === 'web' && a.url === 'https://example.com/'));
 
     // Revoking token disconnects and rejects subsequent bridge auth
@@ -477,6 +496,42 @@ test('remote custom agent service (openmotion-agent-v1) probes, keeps secrets pr
     await new Promise<void>(resolve => mockAgentServer.close(() => resolve()));
   }
 }));
+
+test('remote Agent turns fail if the service disconnects or returns a structured HTTP failure', async () => {
+  let upstreamUnavailable = false;
+  const server = createServer((_req, res) => {
+    if (upstreamUnavailable) {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('Upstream unavailable');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('event: thread.started\ndata: {"threadId":"existing-thread"}\n\n');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as { port: number };
+    const run = () => executeRemoteServiceRun({
+      endpoint: `http://127.0.0.1:${port}`,
+      authType: 'none',
+    }, {
+      runId: 'run-1', chatId: 'chat-1', engine: 'test-agent', prompt: 'Hello',
+      instructions: '', dynamicTools: [], permissionMode: 'on-request',
+    }, {
+      onEvent: event => assert.equal(event.type, 'thread.started'),
+      onToolCall: () => assert.fail('No tool should execute'),
+      signal: new AbortController().signal,
+    });
+    await assert.rejects(run, /stream disconnected before completion/);
+    upstreamUnavailable = true;
+    await assert.rejects(run, error => {
+      assert.equal(superAgentError(error), 'NETWORK_ERROR');
+      return true;
+    });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 test('separate AgentRuntimeRegistry instances isolate fallback empty state across workspaces', async () => {
   const dirA = await mkdtemp(path.join(os.tmpdir(), 'openmotion-rt-a-'));

@@ -1,3 +1,4 @@
+import { assetManageActions } from './capability-tools.ts';
 import { reviewCommentsPrompt } from './review-comments.ts';
 import { formatTemplatePrompt } from './template-prompts.ts';
 import { templateGuideContinuationInstruction } from './template-guide.ts';
@@ -24,6 +25,8 @@ export type IntegrationInfo = {
   deployment?: { type: 'docker'; containerName: string };
   templateSource?: 'repository' | 'hosted' | 'cms';
   templateEnvironment?: 'dev' | 'prod';
+  kernelMode?: 'v2' | 'legacy';
+  mcpProfile?: 'opendesign' | 'phase1' | 'legacy';
   name: string; version: string; previewUrl: string; dataDirectory: string;
   transport: { type: 'stdio'; command: string; args: string[]; cwd?: string; env: Record<string, string> };
   httpTransport?: { type: 'streamable-http'; url: string; authScheme: 'bearer'; authRequired: boolean };
@@ -156,7 +159,14 @@ export function templatePrompt(_info: IntegrationInfo, _host: IntegrationHost, t
 }
 
 export function agentGuide(info: IntegrationInfo, host: IntegrationHost) {
+  const isV2 = info.kernelMode === 'v2' || info.mcpProfile === 'opendesign';
   if (host === 'chatgpt') return `# OpenMotion · ChatGPT 接入\n\n${manualConnection(info, host)}\n\n本地工作区：${info.previewUrl}\n请从 MCP 接入页面选择可用的本机客户端。\n`;
+  const verifyCall = isV2
+    ? 'opendesign_discover(target="workspace")'
+    : 'openmotion_get_project';
+  const deepseekVerifyTool = isV2
+    ? 'mcp__openmotion__opendesign_discover（传 target="workspace"）'
+    : 'mcp__openmotion__openmotion_get_project';
   return `# OpenMotion · ${hostNames[host]} 接入指引
 
 OpenMotion — Agent 会话、动效模板与可编辑产物。
@@ -186,10 +196,10 @@ ${manualConnection(info, host)}
 ${integrationConfig(info, host).text}\`\`\`
 
 配置中的绝对路径、MOTION_DATA_DIR 和 PORT 来自正在运行的服务，不要换成其他副本。必要时新建会话加载工具。
-通过 initialize 和 tools/list 确认工具加载，再调用 openmotion_get_project，核对返回的 dataDirectory。
+通过 initialize 和 tools/list 确认工具加载，再调用 ${verifyCall}，核对返回的 dataDirectory。
 网页可达或复制配置不代表 MCP 已连接。只验证接入时不要修改工程。
 If tools are missing, inspect this host's server status and startup output before authoring. Follow the connection diagnosis and recovery section in the shared production guide. A separate command-line probe cannot reconnect or verify this chat; after the host reconnects, read the expected data directory and original project/version through its actual MCP connection.
-${host === 'deepseek' ? '\n将上方条目合并到 Harness 当前配置，保留其他插件。配置模型后重新加载会话，验证工具 mcp__openmotion__openmotion_get_project；以工具列表中的实际名称为准。MCP 启动不需要 DeepSeek 模型 API Key，模型凭据由 Harness 自身管理。官方配置：https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md\n' : ''}
+${host === 'deepseek' ? `\n将上方条目合并到 Harness 当前配置，保留其他插件。配置模型后重新加载会话，验证工具 ${deepseekVerifyTool}；以工具列表中的实际名称为准。MCP 启动不需要 DeepSeek 模型 API Key，模型凭据由 Harness 自身管理。官方配置：https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md\n` : ''}
 
 ## 工具
 
@@ -201,7 +211,9 @@ ${info.tools.map(tool => `- ${tool.name}: ${tool.description}`).join('\n')}
 \`\`\`sh
 ${apiDiscoveryCommand(info)}
 \`\`\`
-Use the public OpenMotion Tools returned by tools/list; the current registry determines the available set. 按本轮意图选择已安装的专业/通用工程入口，已有任务直接续用。安装的 Skill 文档或 resources/list、resources/read 读取相同指引；专业短 ID 为 director/template/recreate/video-to-template，production/start 保留工程入口与兼容导航。固定引擎指南为 openmotion://engine/SKILL.md。
+${isV2
+    ? 'Use the public OpenDesign Kernel v2 Tools returned by tools/list; the current registry determines the available set. Before authoring in any studio, read opendesign://workflow/<domain>/start (game|design|motion|media) via resources/read or opendesign_catalog(kind="workflows", action="get", id="<domain>/start").'
+    : 'Use the public OpenMotion Tools returned by tools/list; the current registry determines the available set. 按本轮意图选择已安装的专业/通用工程入口，已有任务直接续用。安装的 Skill 文档或 resources/list、resources/read 读取相同指引；专业短 ID 为 director/template/recreate/video-to-template，production/start 保留工程入口与兼容导航。固定引擎指南为 openmotion://engine/SKILL.md。'}
 
 ${workflowEntryGuide}
 
@@ -229,7 +241,7 @@ Local project menus use openmotion_manage_project for rename, independent duplic
 
 Offline sharing uses openmotion_project_archive: list projects with openmotion_get_project, export explicit projectIds or all=true, or import an absolute local ZIP sourcePath as independent copies. Retain a stable requestId. Studio All projects and Import projects use the same service. ZIP packages include current source, local assets and fonts; external URLs still require network access. Import does not switch or overwrite an existing project.
 
-For NEW generated media or atomic media capabilities, prefer the Unified Capability Center Meta-Tools: call openmotion_capability_discover (list/describe/quote/providers/models) to inspect live atomic capabilities and provider schemas, openmotion_capability_run with capabilityId (never simulate a live atomic capability with generic model prompts), openmotion_job_manage (list/status/cancel/retry_save/resume) with the original jobId, and openmotion_asset_manage (list/get/read/import/update/import_to_project/brand_kit) at a pinned assetId/versionId. Compatible calls through openmotion_media_use inspect/reference/models/schema/cancel and openmotion_assets_use generate with the full model ID, status with the original jobId, get/read at a pinned assetId/versionId, and import_to_project only for selected film assets remain supported. No project is required for standalone generation. Use openmotion_assets only when tools/list lacks the preferred name; it has no read, so inspect adopted local media with available tools. Keep old media_use jobs on their original Tool/projectId/jobId and never import their project files twice. Image references pin exact image versions: image models with supportsImageReference edit with up to their maxInputImages (one for local Codex and OpenDesign account models), and video models that report maxInputImages take one image as the first frame; first-and-last-frame video is unavailable. Use resume with the original jobId and a stable requestId to check a failed/interrupted Cloud task with a known remoteId, without uploading inputs or submitting another paid generation. Cancelled jobs and confirmed remote failures cannot resume. Use retry_save only for retained local outputs (savePending); regeneration is a separate paid request requiring authorization. Studio offers Check original task on eligible failed jobs. Reference counts follow the selected model before any reference file is read; there is no fixed library count ceiling. Local Codex/account editing remains one image, video remains one first frame, and project referenceAsset remains image-only. Follow the shared generation boundary in production/materials. Keep credentials in Settings, obtain missing spend consent, explain unsupported capabilities and proposed alternatives, and do not silently downgrade. Regenerate only within the asset count and spend the user explicitly approved, including any retries they approved; otherwise ask before another paid request; unknown outcomes require original-job inspection, not a new paid submission.
+For NEW generated media or atomic media capabilities, prefer the Unified Capability Center Meta-Tools: call openmotion_capability_discover (list/describe/quote/providers/models) to inspect live atomic capabilities and provider schemas, openmotion_capability_run with capabilityId (never simulate a live atomic capability with generic model prompts), openmotion_job_manage (list/status/cancel/retry_save/resume) with the original jobId, and openmotion_asset_manage (${assetManageActions.join('/')}) for workspace assets. Use present_asset with a target conversationId and a workspace-relative path or pinned assetId/versionId. For a named GLB clip, pass its exact embedded name as animation. Compatible calls through openmotion_media_use inspect/reference/models/schema/cancel and openmotion_assets_use generate with the full model ID, status with the original jobId, get/read at a pinned assetId/versionId, and import_to_project only for selected film assets remain supported. No project is required for standalone generation. Use openmotion_assets only when tools/list lacks the preferred name; it has no read, so inspect adopted local media with available tools. Keep old media_use jobs on their original Tool/projectId/jobId and never import their project files twice. Image references pin exact image versions: image models with supportsImageReference edit with up to their maxInputImages (one for local Codex and OpenDesign account models), and video models that report maxInputImages take one image as the first frame; first-and-last-frame video is unavailable. Use resume with the original jobId and a stable requestId to check a failed/interrupted Cloud task with a known remoteId, without uploading inputs or submitting another paid generation. Cancelled jobs and confirmed remote failures cannot resume. Use retry_save only for retained local outputs (savePending); regeneration is a separate paid request requiring authorization. Studio offers Check original task on eligible failed jobs. Reference counts follow the selected model before any reference file is read; there is no fixed library count ceiling. Local Codex/account editing remains one image, video remains one first frame, and project referenceAsset remains image-only. Follow the shared generation boundary in production/materials. Keep credentials in Settings, obtain missing spend consent, explain unsupported capabilities and proposed alternatives, and do not silently downgrade. Regenerate only within the asset count and spend the user explicitly approved, including any retries they approved; otherwise ask before another paid request; unknown outcomes require original-job inspection, not a new paid submission.
 
 For Workflows (scenario runs), load the workflow's grouped Skills first—call openmotion_get_skill for library:* Skills and resources/read for openmotion://workflow/*/start guides—then call openmotion_assets_use with action=scenario and scenario.command (catalog, list, get, create, update_brief, update_step, generate, sync, add_pool, add_iteration, link_design, link_motion, embed_image, export). Identify the active run and current expectedRevision with list/get before mutating, and re-read on conflicts. Direct media generation inside a workflow run uses command=generate + command=sync; Agent-processed or refined workspace assets save back into the active workflow run version's Assets and step history atomically via command=add_pool with recordIteration=true (passing stepId and source="agent" on each item) and a stable requestId. Link HTML pages via command=link_design and editable Motion projects via command=link_motion. For Batch Content Optimization, call openmotion_assets_use with action=batch (catalog, create, start, get, retry_failed, cancel, export) to adapt or optimize up to 50 items concurrently across mcp-pipeline, agent-optimize, or scenario-matrix modes; for automation triggers, call action=trigger (list, create, update, delete, fire, runs).
 Local fonts use openmotion://fonts/index and per-family resources for selection and on-demand preparation; openmotion_import_assets imports the selected local files and optional licenses with actual metadata and relative CSS. Check required copy and mixed-script rendering before delivery. 素材通过 openmotion_import_assets 批量持久导入实际本机附件，检查逐项结果；再用 openmotion_edit_project 保存原生 HTML/CSS/JS 和可选需求，传 expectedRevision、expectedVersionId 及稳定 requestId。冲突时重新读，不盲目覆盖 GUI 修改。

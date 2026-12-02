@@ -1,9 +1,14 @@
 /** Per-task project directory resolution and turn-level filesystem checkpoint diffing for Super Agent. */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { accountDirectory } from './account-directory.ts';
+import { isLocalDirectEnabled } from './agent-runtimes.ts';
+import { detectGameAssetPreview, MAX_PREVIEW_JSON_BYTES } from '../shared/game-asset-preview.ts';
 import {
   buildUnifiedDiffPreview,
   isBinaryFilePath,
@@ -26,6 +31,31 @@ const MAX_DIFF_TEXT_CHARS = 128 * 1024;
 const MAX_TURN_CHANGED_FILES = 200;
 const MAX_TOTAL_DIFF_CHARS = 160 * 1024;
 const IMAGE_PREVIEW_RE = /\.(?:png|jpe?g|webp|gif|avif|svg)$/i;
+const REGISTERED_ROOT_ID_RE = /^[a-f0-9]{32}$/;
+const DEFAULT_FILE_ROOT_TTL_MS = 30 * 60 * 1000;
+const MAX_REGISTERED_FILE_ROOTS = 64;
+const MAX_FILE_ROOT_REGISTRIES = 128;
+const PROTECTED_REGISTER_STORE_SUBDIRS = [
+  'model-gateway',
+  'account',
+  'editor',
+  'runtime',
+  'agents',
+  'triggers',
+  'jobs',
+  'super-agent',
+] as const;
+const PROTECTED_READ_STORE_SUBDIRS = [
+  'model-gateway',
+  'account',
+  'editor',
+  'runtime',
+  'agents',
+  'triggers',
+  'jobs',
+] as const;
+const PROTECTED_READ_STORE_FILES = new Set(['preview.json', 'export.json', 'server.json', 'workspace.json']);
+const WORKSPACE_MCP_CONFIG_RE = /^mcp-[a-z0-9-]+\.json$/i;
 
 const COMMON_IGNORED_DIRS = new Set([
   '.git',
@@ -145,6 +175,8 @@ export function collectTaskProjectRoots(
     designIds?: Iterable<string>;
     motionIds?: Iterable<string>;
     includeTaskCwd?: boolean;
+    /** When false, a persisted custom `workingDir` is never resolved into a root (cloud deployments). */
+    allowCustomRoots?: boolean;
   },
 ): TaskProjectRoot[] {
   const roots: TaskProjectRoot[] = [];
@@ -188,13 +220,16 @@ export function collectTaskProjectRoots(
   };
 
   if (extra?.includeTaskCwd !== false) {
-    if (typeof chat.workingDir === 'string' && chat.workingDir.trim()) {
-      const dir = chat.workingDir.trim();
+    const customDir = typeof chat.workingDir === 'string' ? chat.workingDir.trim() : '';
+    // Cloud deployments must never adopt a host path persisted by a local bridge as a task root.
+    if (customDir && extra?.allowCustomRoots === false) {
+      /* Skip the custom working directory root entirely. */
+    } else if (customDir) {
       addRoot({
-        key: `custom:${dir}`,
+        key: `custom:${customDir}`,
         kind: 'custom',
-        dir,
-        preferredLabel: path.basename(dir) || 'workspace',
+        dir: customDir,
+        preferredLabel: path.basename(customDir) || 'workspace',
       });
     } else {
       addRoot({
@@ -449,9 +484,15 @@ async function captureDirectoryRootSnapshot(root: TaskProjectRoot): Promise<Root
 }
 
 /** Capture a bounded filesystem or Git working-tree snapshot across all task project roots. */
-export async function captureWorkspaceSnapshot(roots: TaskProjectRoot[]): Promise<WorkspaceSnapshot> {
+export async function captureWorkspaceSnapshot(
+  roots: TaskProjectRoot[],
+  options: { allowCustomRoots?: boolean } = {},
+): Promise<WorkspaceSnapshot> {
   const snapshot: WorkspaceSnapshot = new Map();
+  const allowCustomRoots = options.allowCustomRoots ?? isLocalDirectEnabled();
   for (const root of roots) {
+    // Without local direct access a host path is never stat-ed, walked, read or queried through git.
+    if (!allowCustomRoots && root.kind === 'custom') continue;
     const st = await lstat(root.dir).catch(() => null);
     if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
     const useGit = root.kind === 'custom' && await isGitWorkTree(root.dir);
@@ -739,6 +780,27 @@ const MIME_BY_EXT: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.ktx2': 'image/ktx2',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.obj': 'model/obj',
+  '.mtl': 'model/mtl',
+  '.fbx': 'application/octet-stream',
+  '.stl': 'model/stl',
+  '.ply': 'application/octet-stream',
+  '.bvh': 'text/plain',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
   '.pdf': 'application/pdf',
   '.yaml': 'text/yaml',
   '.yml': 'text/yaml',
@@ -758,11 +820,14 @@ export async function resolveBrowsableRoots(
   chat: Pick<SuperAgentChat, 'id' | 'workingDir' | 'artifacts'> | null,
   workingDir?: string,
   fallbackRepoDir?: string,
+  options: { allowCustomRoots?: boolean } = {},
 ): Promise<TaskProjectRoot[]> {
+  const allowCustomRoots = options.allowCustomRoots ?? isLocalDirectEnabled();
   const roots: TaskProjectRoot[] = [];
   const seenDirs = new Set<string>();
 
   const pushRoot = async (candidate: TaskProjectRoot) => {
+    if (!allowCustomRoots && candidate.kind === 'custom') return;
     const resolved = path.resolve(candidate.dir);
     if (seenDirs.has(resolved)) return;
     const st = await lstat(resolved).catch(() => null);
@@ -771,7 +836,7 @@ export async function resolveBrowsableRoots(
     roots.push({ ...candidate, dir: resolved });
   };
 
-  if (workingDir && workingDir.trim()) {
+  if (allowCustomRoots && workingDir && workingDir.trim()) {
     const dir = workingDir.trim();
     await pushRoot({
       key: `custom:${dir}`,
@@ -787,7 +852,7 @@ export async function resolveBrowsableRoots(
     }
   }
 
-  if (fallbackRepoDir && fallbackRepoDir.trim()) {
+  if (allowCustomRoots && fallbackRepoDir && fallbackRepoDir.trim()) {
     const resolvedFallback = path.resolve(fallbackRepoDir.trim());
     if (!seenDirs.has(resolvedFallback)) {
       const label = path.basename(resolvedFallback) || 'workspace';
@@ -803,9 +868,282 @@ export async function resolveBrowsableRoots(
   return roots;
 }
 
+export interface RegisteredWorkspaceRoot {
+  rootId: string;
+  rootKey: string;
+  dir: string;
+  label: string;
+  expiresAt: number;
+}
+
+export interface ProtectedPathPolicy {
+  storeReal: string;
+  externalDirs: string[];
+}
+
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+}
+
+function isRelativeWithin(rel: string): boolean {
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isWithinOrEqualPath(baseDir: string, candidate: string): boolean {
+  const rel = path.relative(normalizePathForCompare(baseDir), normalizePathForCompare(candidate));
+  return rel === '' || isRelativeWithin(rel);
+}
+
+function isEqualPath(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+async function resolveNearestRealPath(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  try {
+    return await realpath(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent === resolved) return resolved;
+    return path.join(await resolveNearestRealPath(parent), path.basename(resolved));
+  }
+}
+
+async function buildProtectedPathPolicy(storeDir: string): Promise<ProtectedPathPolicy> {
+  const storeReal = await resolveNearestRealPath(storeDir);
+  const externalCandidates = [
+    accountDirectory(storeDir),
+    path.join(os.homedir(), '.config', 'opendesign-wechat'),
+  ];
+  const externalDirs: string[] = [];
+  for (const candidate of externalCandidates) {
+    const realCandidate = await resolveNearestRealPath(candidate);
+    if (!externalDirs.some(existing => isEqualPath(existing, realCandidate))) {
+      externalDirs.push(realCandidate);
+    }
+  }
+  return { storeReal, externalDirs };
+}
+
+export function isProtectedStoreRoot(storeReal: string, dirReal: string, externalDirs: string[] = []): boolean {
+  if (isEqualPath(storeReal, dirReal)) return true;
+  if (externalDirs.some(extDir => isWithinOrEqualPath(extDir, dirReal))) return true;
+  return PROTECTED_REGISTER_STORE_SUBDIRS.some(sub => isWithinOrEqualPath(path.join(storeReal, sub), dirReal));
+}
+
+export function isProtectedStoreFile(
+  storeReal: string,
+  targetReal: string,
+  options: { rootKind?: SuperAgentProjectKind; externalDirs?: string[] } = {},
+): boolean {
+  if (options.externalDirs?.some(extDir => isWithinOrEqualPath(extDir, targetReal))) {
+    return true;
+  }
+  if (PROTECTED_READ_STORE_SUBDIRS.some(sub => isWithinOrEqualPath(path.join(storeReal, sub), targetReal))) {
+    return true;
+  }
+  const superAgentDir = path.join(storeReal, 'super-agent');
+  if (isWithinOrEqualPath(superAgentDir, targetReal)) {
+    // Only a chat's own workspace root may read files under super-agent/work/<chatId>, never custom/registered roots.
+    if (options.rootKind !== 'workspace') return true;
+    const workDir = path.join(superAgentDir, 'work');
+    if (!isWithinOrEqualPath(workDir, targetReal)) return true;
+    const workRel = path.relative(normalizePathForCompare(workDir), normalizePathForCompare(targetReal));
+    const segments = workRel ? workRel.split(path.sep) : [];
+    // Block top-level runtime MCP config files (<store>/super-agent/work/<chatId>/mcp-*.json) that carry Bearer tokens.
+    if (segments.length === 2 && WORKSPACE_MCP_CONFIG_RE.test(segments[1])) {
+      return true;
+    }
+  }
+  const rel = path.relative(normalizePathForCompare(storeReal), normalizePathForCompare(targetReal));
+  if (!rel || !isRelativeWithin(rel)) return false;
+  const top = rel.split(path.sep)[0].toLowerCase();
+  return PROTECTED_READ_STORE_FILES.has(top);
+}
+
+/** Workspace-scoped, short-lived registry for pre-chat Coding mode working directories. */
+export class SuperAgentFileRootRegistry {
+  readonly storeDir: string;
+  readonly ttlMs: number;
+  private readonly entries = new Map<string, RegisteredWorkspaceRoot>();
+
+  constructor(storeDir: string, ttlMs = DEFAULT_FILE_ROOT_TTL_MS) {
+    this.storeDir = path.resolve(storeDir);
+    this.ttlMs = ttlMs;
+  }
+
+  private prune(now: number) {
+    for (const [id, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(id);
+    }
+  }
+
+  async register(rawDir: unknown, now = Date.now()): Promise<RegisteredWorkspaceRoot> {
+    if (typeof rawDir !== 'string') throw new Error('INVALID_FILE_ROOT');
+    const trimmed = rawDir.trim();
+    if (!trimmed || trimmed.length > 1024 || trimmed.includes('\0') || !path.isAbsolute(trimmed)) {
+      throw new Error('INVALID_FILE_ROOT');
+    }
+    const resolved = path.resolve(trimmed);
+    const st = await lstat(resolved).catch(() => null);
+    if (!st) throw new Error('FILE_ROOT_NOT_FOUND');
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('INVALID_FILE_ROOT');
+    const realDir = await realpath(resolved).catch(() => null);
+    if (!realDir) throw new Error('FILE_ROOT_NOT_FOUND');
+    const policy = await buildProtectedPathPolicy(this.storeDir);
+    if (isProtectedStoreRoot(policy.storeReal, realDir, policy.externalDirs)) {
+      throw new Error('INVALID_FILE_ROOT');
+    }
+
+    this.prune(now);
+    const expiresAt = now + this.ttlMs;
+    for (const entry of this.entries.values()) {
+      if (entry.dir === realDir) {
+        entry.expiresAt = expiresAt;
+        return { ...entry };
+      }
+    }
+    if (this.entries.size >= MAX_REGISTERED_FILE_ROOTS) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    const rootId = randomBytes(16).toString('hex');
+    const entry: RegisteredWorkspaceRoot = {
+      rootId,
+      rootKey: `registered:${rootId}`,
+      dir: realDir,
+      label: path.basename(realDir) || 'workspace',
+      expiresAt,
+    };
+    this.entries.set(rootId, entry);
+    return { ...entry };
+  }
+
+  resolve(rootId: unknown, now = Date.now()): RegisteredWorkspaceRoot | null {
+    if (typeof rootId !== 'string') return null;
+    const trimmed = rootId.trim();
+    if (!REGISTERED_ROOT_ID_RE.test(trimmed)) return null;
+    this.prune(now);
+    const entry = this.entries.get(trimmed);
+    if (!entry || entry.expiresAt <= now) {
+      this.entries.delete(trimmed);
+      return null;
+    }
+    return { ...entry };
+  }
+}
+
+const fileRootRegistries = new Map<string, SuperAgentFileRootRegistry>();
+
+export function superAgentFileRootsFor(storeDir: string): SuperAgentFileRootRegistry {
+  const key = path.resolve(storeDir);
+  let registry = fileRootRegistries.get(key);
+  if (!registry) {
+    if (fileRootRegistries.size >= MAX_FILE_ROOT_REGISTRIES) {
+      const oldest = fileRootRegistries.keys().next().value;
+      if (oldest !== undefined) fileRootRegistries.delete(oldest);
+    }
+    registry = new SuperAgentFileRootRegistry(key);
+    fileRootRegistries.set(key, registry);
+  }
+  return registry;
+}
+
+/** Rewrite ephemeral registered:<rootId> attachment keys to custom:<workingDir> when they match the persisted chat dir. */
+export async function normalizeRegisteredAttachmentRootKeys(
+  storeDir: string,
+  attachments: SuperAgentResourceAttachment[] | undefined,
+  workingDir: string | undefined,
+): Promise<SuperAgentResourceAttachment[] | undefined> {
+  if (!attachments?.length || !workingDir?.trim()) return attachments;
+  const hasRegistered = attachments.some(att => typeof att.rootKey === 'string' && att.rootKey.startsWith('registered:'));
+  if (!hasRegistered) return attachments;
+  const targetReal = await realpath(workingDir.trim()).catch(() => path.resolve(workingDir.trim()));
+  const registry = superAgentFileRootsFor(storeDir);
+  return attachments.map(att => {
+    const match = typeof att.rootKey === 'string' ? /^registered:([a-f0-9]{32})$/.exec(att.rootKey) : null;
+    if (!match) return att;
+    const entry = registry.resolve(match[1]);
+    if (!entry || !isEqualPath(entry.dir, targetReal)) return att;
+    return { ...att, rootKey: `custom:${workingDir.trim()}` };
+  });
+}
+
+export async function resolveAuthorizedWorkspaceRoots(input: {
+  storeDir: string;
+  chatId?: string;
+  chat?: Pick<SuperAgentChat, 'id' | 'workingDir' | 'artifacts'> | null;
+  rootId?: string;
+  workingDir?: string;
+  registry: SuperAgentFileRootRegistry;
+  requireScope?: boolean;
+  allowCustomRoots?: boolean;
+}): Promise<{ roots: TaskProjectRoot[]; scope: { chatId?: string; rootId?: string } }> {
+  const allowCustomRoots = input.allowCustomRoots ?? isLocalDirectEnabled();
+  const chatId = input.chatId?.trim() || undefined;
+  const rootId = input.rootId?.trim() || undefined;
+  const rawWorkingDir = input.workingDir?.trim() || undefined;
+
+  if (rawWorkingDir) {
+    throw new Error('UNAUTHORIZED_FILE_ROOT');
+  }
+  if (rootId && !allowCustomRoots) {
+    throw new Error('UNAUTHORIZED_FILE_ROOT');
+  }
+  if (chatId && !input.chat) {
+    throw new Error('FILE_ROOT_NOT_FOUND');
+  }
+
+  const roots: TaskProjectRoot[] = [];
+  const seenDirs = new Set<string>();
+  const pushVerified = async (candidate: TaskProjectRoot) => {
+    if (!allowCustomRoots && candidate.kind === 'custom') return;
+    const resolved = path.resolve(candidate.dir);
+    if (seenDirs.has(resolved)) return;
+    const st = await lstat(resolved).catch(() => null);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return;
+    seenDirs.add(resolved);
+    roots.push({ ...candidate, dir: resolved });
+  };
+
+  let authorizedRootId: string | undefined;
+  if (rootId) {
+    const registered = input.registry.resolve(rootId);
+    if (!registered) throw new Error('FILE_ROOT_NOT_FOUND');
+    await pushVerified({
+      key: registered.rootKey,
+      kind: 'custom',
+      dir: registered.dir,
+      label: registered.label,
+    });
+    if (!roots.length) throw new Error('FILE_ROOT_NOT_FOUND');
+    authorizedRootId = registered.rootId;
+  }
+
+  if (chatId && input.chat) {
+    for (const root of collectTaskProjectRoots(input.storeDir, input.chat)) {
+      await pushVerified(root);
+    }
+  }
+
+  if (!chatId && !authorizedRootId) {
+    if (input.requireScope) throw new Error('FILE_ROOT_NOT_FOUND');
+    return { roots: [], scope: {} };
+  }
+
+  return {
+    roots,
+    scope: {
+      ...(chatId ? { chatId } : {}),
+      ...(authorizedRootId ? { rootId: authorizedRootId } : {}),
+    },
+  };
+}
+
 export async function listTaskWorkspaceEntries(
   roots: TaskProjectRoot[],
-  options: { query?: string; limit?: number } = {},
+  options: { query?: string; limit?: number; storeDir?: string } = {},
 ): Promise<SuperAgentResourceAttachment[]> {
   const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
   const terms = query ? query.split(/\s+/).filter(Boolean) : [];
@@ -814,6 +1152,9 @@ export async function listTaskWorkspaceEntries(
     : 80;
   const multipleRoots = roots.length > 1;
   const maxScanEntries = 2000;
+  const protectedPolicy = options.storeDir
+    ? await buildProtectedPathPolicy(options.storeDir)
+    : null;
 
   type Candidate = {
     item: SuperAgentResourceAttachment;
@@ -823,12 +1164,13 @@ export async function listTaskWorkspaceEntries(
 
   for (const root of roots) {
     if (candidates.length >= maxScanEntries) break;
+    const rootReal = await realpath(root.dir).catch(() => path.resolve(root.dir));
     const queue: { relPrefix: string; depth: number }[] = [{ relPrefix: '', depth: 0 }];
     let scannedInRoot = 0;
 
     while (queue.length > 0 && scannedInRoot < maxScanEntries && candidates.length < maxScanEntries) {
       const next = queue.shift()!;
-      const absDir = next.relPrefix ? path.join(root.dir, ...next.relPrefix.split('/')) : root.dir;
+      const absDir = next.relPrefix ? path.join(rootReal, ...next.relPrefix.split('/')) : rootReal;
       const entries = await readdir(absDir, { withFileTypes: true }).catch(() => null);
       if (!entries) continue;
 
@@ -839,6 +1181,15 @@ export async function listTaskWorkspaceEntries(
         const isDir = entry.isDirectory();
         const relPath = next.relPrefix ? `${next.relPrefix}/${entry.name}` : entry.name;
         if (shouldIgnoreEntry(root.kind, relPath, entry.name, isDir)) continue;
+        if (
+          protectedPolicy
+          && isProtectedStoreFile(protectedPolicy.storeReal, path.join(absDir, entry.name), {
+            rootKind: root.kind,
+            externalDirs: protectedPolicy.externalDirs,
+          })
+        ) {
+          continue;
+        }
         scannedInRoot += 1;
 
         const parentDir = path.posix.dirname(relPath);
@@ -927,91 +1278,104 @@ export async function listTaskWorkspaceEntries(
   return candidates.slice(0, limit).map(c => c.item);
 }
 
-async function readResolvedWorkspaceFile(
-  rootKey: string,
+async function openResolvedWorkspaceFile(
+  root: TaskProjectRoot,
   relPath: string,
+  rootReal: string,
   targetReal: string,
-): Promise<{
-  rootKey: string;
-  path: string;
-  binary: boolean;
-  sizeBytes: number;
-  mimeType: string;
-  content?: string;
-  rawBuffer?: Buffer;
-}> {
-  const st = await lstat(targetReal).catch(() => null);
-  if (!st || !st.isFile()) {
+  protectedPolicy: ProtectedPathPolicy | null = null,
+) {
+  if (
+    protectedPolicy
+    && isProtectedStoreFile(protectedPolicy.storeReal, targetReal, {
+      rootKind: root.kind,
+      externalDirs: protectedPolicy.externalDirs,
+    })
+  ) {
+    throw new Error('INVALID_FILE_PATH');
+  }
+  const expected = await lstat(targetReal, { bigint: true }).catch(() => null);
+  if (!expected?.isFile()) {
     throw new Error('FILE_NOT_FOUND');
   }
-
-  const mimeType = inferAttachmentMimeType(relPath);
-  const maxRawBytes = 15 * 1024 * 1024;
-  if (st.size > maxRawBytes) {
-    return {
-      rootKey,
-      path: relPath,
-      binary: true,
-      sizeBytes: st.size,
-      mimeType,
-    };
+  const handle = await open(targetReal, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    const verifiedReal = await realpath(targetReal);
+    if (!opened.isFile() || expected.dev !== opened.dev || expected.ino !== opened.ino ||
+        !isWithinRootLexical(rootReal, verifiedReal) ||
+        (protectedPolicy && isProtectedStoreFile(protectedPolicy.storeReal, verifiedReal, {
+          rootKind: root.kind,
+          externalDirs: protectedPolicy.externalDirs,
+        }))) {
+      throw new Error('INVALID_FILE_PATH');
+    }
+    return { rootKey: root.key, path: relPath, sizeBytes: Number(opened.size), mimeType: inferAttachmentMimeType(relPath), handle };
+  } catch (error) {
+    await handle.close();
+    throw error;
   }
+}
 
-  const buf = await readFile(targetReal);
-  const sample = buf.subarray(0, 4096);
-  const binary = isBinaryFilePath(relPath) || sample.includes(0);
-  if (binary) {
-    return {
-      rootKey,
-      path: relPath,
-      binary: true,
-      sizeBytes: st.size,
-      mimeType,
-      rawBuffer: buf,
-    };
+export async function workspaceFileMetadata(file: Awaited<ReturnType<typeof openResolvedWorkspaceFile>>) {
+  let previewKind = detectGameAssetPreview(file.path);
+  if (isBinaryFilePath(file.path)) return { binary: true, previewKind };
+  const inspectJson = !previewKind && /\.json$/i.test(file.path) && file.sizeBytes <= MAX_PREVIEW_JSON_BYTES;
+  // One extra byte detects a file that grew after it was opened.
+  const buf = Buffer.alloc(inspectJson ? file.sizeBytes + 1 : Math.min(MAX_TEXT_READ_BYTES, file.sizeBytes));
+  let bytesRead = 0;
+  while (bytesRead < buf.length) {
+    const read = await file.handle.read(buf, bytesRead, buf.length - bytesRead, bytesRead);
+    if (!read.bytesRead) break;
+    bytesRead += read.bytesRead;
   }
+  if (buf.subarray(0, Math.min(bytesRead, 4096)).includes(0)) {
+    return { binary: true, previewKind };
+  }
+  const content = buf.toString('utf8', 0, Math.min(bytesRead, MAX_TEXT_READ_BYTES));
+  if (inspectJson && bytesRead === file.sizeBytes) {
+    previewKind = detectGameAssetPreview(file.path, bytesRead <= MAX_TEXT_READ_BYTES ? content : buf.toString('utf8', 0, bytesRead));
+  }
+  return { binary: false, content, previewKind };
+}
 
-  const text = buf.subarray(0, MAX_TEXT_READ_BYTES).toString('utf8');
-  return {
-    rootKey,
-    path: relPath,
-    binary: false,
-    sizeBytes: st.size,
-    mimeType,
-    content: text,
-    rawBuffer: buf,
-  };
+/** Single inclusive range for playback and seeking. */
+export function workspaceFileRange(header: string, size: number) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match || (!match[1] && !match[2]) || !size) return null;
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return null;
+  const start = match[1] ? first : Math.max(0, size - last);
+  const end = match[1] && match[2] ? Math.min(last, size - 1) : size - 1;
+  return start <= end ? { start, end } : null;
 }
 
 function isWithinRootLexical(rootDir: string, candidateAbs: string): boolean {
   const relative = path.relative(path.resolve(rootDir), path.resolve(candidateAbs));
-  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
+  return Boolean(relative) && isRelativeWithin(relative);
 }
 
-export async function readTaskWorkspaceFile(
+export async function openTaskWorkspaceFile(
   roots: TaskProjectRoot[],
   rootKey: string,
   rawRelPath: string,
-): Promise<{
-  rootKey: string;
-  path: string;
-  binary: boolean;
-  sizeBytes: number;
-  mimeType: string;
-  content?: string;
-  rawBuffer?: Buffer;
-}> {
+  options: { storeDir?: string } = {},
+) {
   const trimmedRaw = typeof rawRelPath === 'string' ? rawRelPath.trim() : '';
   if (!trimmedRaw || trimmedRaw.includes('\0')) {
     throw new Error('INVALID_FILE_PATH');
   }
+  const protectedPolicy = options.storeDir
+    ? await buildProtectedPathPolicy(options.storeDir)
+    : null;
   const explicitRootKey = typeof rootKey === 'string' ? rootKey.trim() : '';
   if (explicitRootKey) {
     const relPath = normalizeRelPath(trimmedRaw);
     if (!relPath || relPath.split('/').some(seg => seg === '..')) {
       throw new Error('INVALID_FILE_PATH');
     }
-    const root = roots.find(item => item.key === explicitRootKey) ?? (roots.length === 1 ? roots[0] : undefined);
+    const root = roots.find(item => item.key === explicitRootKey);
     if (!root) {
       throw new Error('FILE_ROOT_NOT_FOUND');
     }
@@ -1024,10 +1388,10 @@ export async function readTaskWorkspaceFile(
     if (!targetReal) throw new Error('FILE_NOT_FOUND');
 
     const relative = path.relative(rootReal, targetReal);
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    if (!relative || !isRelativeWithin(relative)) {
       throw new Error('INVALID_FILE_PATH');
     }
-    return readResolvedWorkspaceFile(root.key, relPath, targetReal);
+    return openResolvedWorkspaceFile(root, relPath, rootReal, targetReal, protectedPolicy);
   }
 
   if (roots.length === 0) {
@@ -1047,8 +1411,8 @@ export async function readTaskWorkspaceFile(
       const rootReal = await realpath(root.dir).catch(() => null);
       if (!rootReal) continue;
       const relative = path.relative(rootReal, targetReal);
-      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
-      return readResolvedWorkspaceFile(root.key, normalizeRelPath(relative), targetReal);
+      if (!relative || !isRelativeWithin(relative)) continue;
+      return openResolvedWorkspaceFile(root, normalizeRelPath(relative), rootReal, targetReal, protectedPolicy);
     }
     throw new Error('INVALID_FILE_PATH');
   }
@@ -1064,10 +1428,10 @@ export async function readTaskWorkspaceFile(
     const targetReal = await realpath(absTarget).catch(() => null);
     if (!targetReal) continue;
     const relative = path.relative(rootReal, targetReal);
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
+    if (!relative || !isRelativeWithin(relative)) continue;
     const st = await lstat(targetReal).catch(() => null);
     if (st?.isFile()) {
-      return readResolvedWorkspaceFile(root.key, relPath, targetReal);
+      return openResolvedWorkspaceFile(root, relPath, rootReal, targetReal, protectedPolicy);
     }
   }
   throw new Error('FILE_NOT_FOUND');

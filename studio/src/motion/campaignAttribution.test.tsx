@@ -5,8 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n/I18n';
 import { studioEvents } from '../../../tracking/events.ts';
 import { validProperties } from '../../../tracking/core.ts';
+import { attributedEntryId, currentProductId } from '../../../shared/product-identity';
 import { BlackFridayTopBanner, resetBlackFridayImpression } from './BlackFridayTopBanner';
-import { ExploreBlackFridayHero } from './ExploreBlackFridayHero';
+import { ExploreBlackFridayHero, resolveExploreHeroCopy } from './ExploreBlackFridayHero';
 import campaignUi from '../i18n/campaign-ui.json';
 import { BLACK_FRIDAY_ENDS_AT, BLACK_FRIDAY_HERO_ENDS_AT, BLACK_FRIDAY_HERO_STARTS_AT, BLACK_FRIDAY_STARTS_AT, bannerDismissedToday, blackFridayActive, blackFridayHeroActive, campaignPricingUrl, dismissBannerToday, readBlackFridayCountdown, resetBannerDismissal } from './campaignAttribution';
 import { PricingEntry } from './PricingEntry';
@@ -35,16 +36,27 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlo
 
 const render = (node: React.ReactNode) => act(() => root.render(<I18nProvider initialLocale="zh-CN">{node}</I18nProvider>));
 const params = (href: string) => new URL(href).searchParams;
+const stripProductPrefix = (value: string) => currentProductId() === 'opengame' ? value.slice('opengame-'.length) : value;
+const entryIdPattern = () => currentProductId() === 'opengame' ? /^opengame-[0-9a-f-]{36}$/ : /^[0-9a-f-]{36}$/;
 
-it('builds a Pricing link that carries the OpenGame entry the website keeps through checkout', () => {
+it('builds a Pricing link that carries the 4D od_* attribution without utm_* params', () => {
   const url = new URL(campaignPricingUrl('zh-CN', 'openmotion_bf_banner', '7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11', new Date('2026-11-22T00:00:00Z')));
   expect(url.origin + url.pathname).toBe('https://open-design.ai/zh/pricing/');
   expect(Object.fromEntries(url.searchParams)).toEqual({
-    od_origin: 'openmotion', od_entry_source: 'openmotion_manage_subscription', od_entry_id: 'opengame-7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11', od_entry_at: '2026-11-22T00:00:00.000Z',
-    utm_source: 'opengame', utm_medium: 'banner', utm_campaign: 'black_friday_2026',
+    od_origin: currentProductId(),
+    od_entry_source: 'bf_banner',
+    od_entry_id: attributedEntryId('7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11'),
+    od_entry_at: '2026-11-22T00:00:00.000Z',
+    od_placement_id: 'gui__studio__header__all',
+    od_campaign_id: 'black_friday_2026',
   });
-  expect(new URL(campaignPricingUrl('en', 'openmotion_header_pricing', 'x')).pathname).toBe('/pricing/');
-  expect(params(campaignPricingUrl('en', 'openmotion_header_pricing', 'x')).get('utm_medium')).toBe('header');
+  expect(url.searchParams.has('utm_source')).toBe(false);
+  expect(url.searchParams.has('utm_medium')).toBe(false);
+  expect(url.searchParams.has('utm_campaign')).toBe(false);
+  const headerUrl = new URL(campaignPricingUrl('en', 'openmotion_header_pricing', 'x', { studioId: 'header', modality: 'all' }));
+  expect(headerUrl.pathname).toBe('/pricing/');
+  expect(headerUrl.searchParams.get('od_entry_source')).toBe('header_pricing');
+  expect(headerUrl.searchParams.get('od_placement_id')).toBe('gui__studio__header__all');
 });
 
 it('reports one banner impression per page load and joins each claim click to its Pricing link', async () => {
@@ -58,13 +70,15 @@ it('reports one banner impression per page load and joins each claim click to it
   const cta = container.querySelector<HTMLAnchorElement>('a[href*="pricing"]')!;
   cta.addEventListener('click', event => event.preventDefault());
   const firstEntry = params(cta.href).get('od_entry_id');
-  expect(firstEntry).toMatch(/^opengame-[0-9a-f-]{36}$/);
-  expect(params(cta.href).get('utm_source')).toBe('opengame');
-  expect(params(cta.href).get('od_entry_source')).toBe('openmotion_manage_subscription');
-  expect(params(cta.href).get('utm_medium')).toBe('banner');
+  expect(firstEntry).toMatch(entryIdPattern());
+  expect(params(cta.href).get('od_origin')).toBe(currentProductId());
+  expect(params(cta.href).get('od_entry_source')).toBe('bf_banner');
+  expect(params(cta.href).get('od_placement_id')).toBe('gui__studio__header__all');
+  expect(params(cta.href).get('od_campaign_id')).toBe('black_friday_2026');
+  expect(params(cta.href).has('utm_source')).toBe(false);
   await act(async () => { cta.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
   const click = tracked().find(row => row.event === 'ui_click')!.properties;
-  expect(click).toMatchObject({ page_name: 'explore', area: 'campaign_banner', element: 'claim_offer', campaign_id: 'black_friday_2026', entry_id: firstEntry!.slice('opengame-'.length) });
+  expect(click).toMatchObject({ page_name: 'explore', area: 'campaign_banner', element: 'claim_offer', campaign_id: 'black_friday_2026', entry_id: stripProductPrefix(firstEntry!) });
   expect(params(cta.href).get('od_entry_id')).not.toBe(firstEntry);
 
   act(() => container.querySelector<HTMLButtonElement>('button[aria-label="关闭活动 Banner"]')!.click());
@@ -77,11 +91,13 @@ it('reports the header Pricing click with the entry id on its link', async () =>
   const link = container.querySelector<HTMLAnchorElement>('a')!;
   link.addEventListener('click', event => event.preventDefault());
   const entry = params(link.href).get('od_entry_id');
-  expect(entry).toMatch(/^opengame-[0-9a-f-]{36}$/);
-  expect(params(link.href).get('utm_source')).toBe('opengame');
-  expect(params(link.href).get('od_entry_source')).toBe('openmotion_manage_subscription');
+  expect(entry).toMatch(entryIdPattern());
+  expect(params(link.href).get('od_origin')).toBe(currentProductId());
+  expect(params(link.href).get('od_entry_source')).toBe('header_pricing');
+  expect(params(link.href).get('od_placement_id')).toBe('gui__studio__header__all');
+  expect(params(link.href).has('utm_source')).toBe(false);
   await act(async () => { link.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
-  expect(tracked()).toEqual([{ event: 'ui_click', properties: expect.objectContaining({ page_name: 'studio', area: 'header', element: 'open_pricing', campaign_id: 'black_friday_2026', entry_id: entry!.slice('opengame-'.length) }) }]);
+  expect(tracked()).toEqual([{ event: 'ui_click', properties: expect.objectContaining({ page_name: 'studio', area: 'header', element: 'open_pricing', campaign_id: 'black_friday_2026', entry_id: stripProductPrefix(entry!) }) }]);
 });
 
 it('registers every reported campaign event in the closed schema', () => {
@@ -102,6 +118,7 @@ it('shows the campaign only inside its window and drops campaign fields afterwar
   expect(blackFridayActive(Date.parse('2026-11-25T12:00:00+08:00'))).toBe(true);
   expect(blackFridayActive(BLACK_FRIDAY_ENDS_AT - 1)).toBe(true);
   expect(blackFridayActive(BLACK_FRIDAY_ENDS_AT)).toBe(false);
+  expect(params(campaignPricingUrl('en', 'openmotion_header_pricing', 'x', new Date(BLACK_FRIDAY_ENDS_AT))).has('od_campaign_id')).toBe(false);
   expect(params(campaignPricingUrl('en', 'openmotion_header_pricing', 'x', new Date(BLACK_FRIDAY_ENDS_AT))).has('utm_campaign')).toBe(false);
 
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -113,7 +130,8 @@ it('shows the campaign only inside its window and drops campaign fields afterwar
   expect(link.getAttribute('aria-label')).toBe('定价');
   await act(async () => { link.click(); });
   expect(tracked().at(-1)?.properties).not.toHaveProperty('campaign_id');
-  expect(params(link.href).get('od_entry_source')).toBe('openmotion_manage_subscription');
+  expect(params(link.href).get('od_entry_source')).toBe('header_pricing');
+  expect(params(link.href).has('od_campaign_id')).toBe(false);
 });
 
 it('keeps a dismissed banner hidden for the rest of the local day only', () => {
@@ -129,7 +147,7 @@ it('localizes the banner and the Pricing label in every supported language', () 
     const messages = campaignUi[locale];
     act(() => root.render(<I18nProvider key={locale} initialLocale={locale}><BlackFridayTopBanner trackingPage="explore" onClose={() => {}} /><PricingEntry trackingPage="studio" /></I18nProvider>));
     expect(container.textContent).toContain(messages['Claim offer']);
-    expect(container.textContent).toContain(messages['7-day unlimited image gen']);
+    expect(container.textContent).toContain(messages['Unlimited Magi-2, Seedream 5.5, DeepSeek v4.1 Flash & more']);
     expect(container.querySelector('aside')!.getAttribute('aria-label')).toBe(messages['Black Friday campaign banner']);
     // Signed out (the account request fails here): the entry is the localized Pricing label.
     const pricing = [...container.querySelectorAll('a[href*="pricing"]')].at(-1)!;
@@ -165,6 +183,7 @@ it('keeps the Pricing entry with localized Free credits badge before the campaig
   render(<PricingEntry trackingPage="studio" />);
   expect(container.textContent).not.toContain('50% OFF');
   expect(container.textContent).toContain(campaignUi['zh-CN']['Free credits']);
+  expect(params(container.querySelector<HTMLAnchorElement>('a')!.href).has('od_campaign_id')).toBe(false);
   expect(params(container.querySelector<HTMLAnchorElement>('a')!.href).has('utm_campaign')).toBe(false);
   act(() => root.render(<I18nProvider key="en" initialLocale="en"><PricingEntry trackingPage="studio" /></I18nProvider>));
   expect(container.textContent).toContain('Free credits');
@@ -241,26 +260,60 @@ it('localizes the Explore Black Friday hero across all 10 non-English locales wi
     const messages = campaignUi[locale];
     act(() => root.render(<I18nProvider key={locale} initialLocale={locale}><ExploreBlackFridayHero /></I18nProvider>));
     const section = container.querySelector('section[data-bf-hero]')!;
-    expect(section.getAttribute('aria-label')).toBe(messages['Black Friday flagship image 7 days unlimited hero']);
+    expect(section.getAttribute('aria-label')).toBe(messages[currentProductId() === 'opengame' ? 'Black Friday game assets 7 days unlimited hero' : 'Black Friday flagship image 7 days unlimited hero']);
     expect(section.getAttribute('data-script')).toBe(locale === 'zh-CN' ? 'zh' : (locale === 'ja' || locale === 'ko') ? 'cjk' : 'latin');
-    expect(container.textContent).toContain(messages['Flagship Image · 7 Days Unlimited']);
+    expect(container.textContent).toContain(currentProductId() === 'opengame' ? 'GamesUnlimited' : '7 DaysUnlimited');
+    expect(container.textContent).toContain(messages['Unlimited GPT Image 2.0, Nano Banana 2 & Seedream 5.5']);
     expect(container.textContent).toContain(messages['Claim 50% Off']);
-    expect(container.textContent).toContain(messages['Annual Pro & Max']);
-    expect(container.textContent).toContain(messages['API Supported']);
-    expect(container.textContent).toContain(messages['Up to 50% off annual']);
+    if (currentProductId() === 'opengame') {
+      expect(container.textContent).toContain(messages['Unlimited game characters, scenes & props for 7 days']);
+      expect(container.textContent).toContain(messages['Unlimited DeepSeek V4.1 Flash']);
+      expect(container.textContent).not.toContain(messages['Go Pro & Go Max only · images need annual']);
+    } else {
+      expect(container.textContent).toContain(messages['Unlimited DeepSeek V4.1 Flash']);
+      expect(container.textContent).toContain(messages['Go Pro & Go Max only · images need annual']);
+      expect(container.textContent).toContain(messages['Up to 50% off annual']);
+    }
+  }
+});
+
+it('frames the Explore hero around game making in OpenGame and keeps the model-led copy in OpenMotion', () => {
+  const t = ((key: string) => key) as Parameters<typeof resolveExploreHeroCopy>[0];
+  const game = resolveExploreHeroCopy(t, 'opengame');
+  expect(`${game.serifLead} ${game.serifItalic}`).toBe('Games Unlimited');
+  expect(game.sectionLabel).toBe('Black Friday game assets 7 days unlimited hero');
+  expect(game.cnHeadline).toBe('Unlimited game characters, scenes & props for 7 days');
+  expect(game.modalities).toEqual([
+    'Unlimited GPT Image 2.0, Nano Banana 2 & Seedream 5.5',
+    'Unlimited DeepSeek V4.1 Flash',
+  ]);
+  expect(game.offerNote).toBe('');
+  const motion = resolveExploreHeroCopy(t, 'openmotion');
+  expect(motion.cnHeadline).toBe('Unlimited GPT Image 2.0, Nano Banana 2 & Seedream 5.5');
+  expect(motion.modalities).toEqual(['Unlimited DeepSeek V4.1 Flash', 'Go Pro & Go Max only · images need annual']);
+  expect(motion.offerNote).toBe('Up to 50% off annual');
+  expect(`${motion.serifLead} ${motion.serifItalic}`).toBe('7 Days Unlimited');
+  for (const copy of [game, motion]) {
+    expect(JSON.stringify(copy)).not.toMatch(/MAGI|Pro & Max\b/);
   }
 });
 
 it('reports checkout-return plan upgrades and billing failures for PricingEntry and BlackFridayTopBanner', async () => {
   await loadReportingTransport();
-  const responses: Record<string, unknown>[] = [
-    { state: 'signed-in', plan: 'free' },
+  // Each click reads the Free account, opens the plans dialog, then the return refresh reads the next answer.
+  const refreshed: Record<string, unknown>[] = [
     { state: 'signed-in', plan: 'plus' },
-    { state: 'signed-in', plan: 'free' },
     { state: 'signed-in', billingUnavailable: true },
   ];
-  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-    new Response(JSON.stringify(responses.shift() ?? { state: 'signed-out' }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = String(input);
+    const body = url.includes('/settings/account/subscription')
+      ? { url: 'https://open-design.ai/dashboard?billing=plan', opened: true }
+      : url.includes('refresh=true')
+        ? refreshed.shift() ?? { state: 'signed-out' }
+        : { state: 'signed-in', plan: 'free' };
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
 
   try {
     render(<PricingEntry trackingPage="studio" />);
@@ -270,7 +323,7 @@ it('reports checkout-return plan upgrades and billing failures for PricingEntry 
     await act(async () => { link.click(); });
     await act(async () => { window.dispatchEvent(new Event('focus')); });
     expect(tracked().filter(row => row.event === 'entitlement_refresh_result')).toEqual([
-      { event: 'entitlement_refresh_result', properties: { page_name: 'studio', hook_id: 'header_pricing', entry_id: pricingEntryId!.slice('opengame-'.length), outcome: 'success', plan_changed: true } },
+      { event: 'entitlement_refresh_result', properties: { page_name: 'studio', hook_id: 'header_pricing', entry_id: stripProductPrefix(pricingEntryId!), outcome: 'success', plan_changed: true } },
     ]);
 
     vi.mocked(trackMotion).mockClear();
@@ -281,7 +334,29 @@ it('reports checkout-return plan upgrades and billing failures for PricingEntry 
     await act(async () => { bannerLink.click(); });
     await act(async () => { window.dispatchEvent(new Event('focus')); });
     expect(tracked().filter(row => row.event === 'entitlement_refresh_result')).toEqual([
-      { event: 'entitlement_refresh_result', properties: { page_name: 'explore', hook_id: 'bf_banner', entry_id: bannerEntryId!.slice('opengame-'.length), outcome: 'failure', plan_changed: false } },
+      { event: 'entitlement_refresh_result', properties: { page_name: 'explore', hook_id: 'bf_banner', entry_id: stripProductPrefix(bannerEntryId!), outcome: 'failure', plan_changed: false } },
+    ]);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+it('arms the checkout-return refresh again when the plans dialog opens after a guest sign-in', async () => {
+  await loadReportingTransport();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async input =>
+    new Response(JSON.stringify({ state: 'signed-in', plan: String(input).includes('refresh=true') ? 'plus' : 'free' }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  try {
+    render(<PricingEntry trackingPage="studio" />);
+    const entryId = '00000000-0000-4000-8000-000000000009';
+    // Another entry's hook is ignored; the matching one is taken once.
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('motion:upgrade-plans-opened', { detail: { hookId: 'bf_banner', entryId } }));
+      window.dispatchEvent(new CustomEvent('motion:upgrade-plans-opened', { detail: { hookId: 'header_pricing', entryId } }));
+    });
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(tracked().filter(row => row.event === 'entitlement_refresh_result')).toEqual([
+      { event: 'entitlement_refresh_result', properties: { page_name: 'studio', hook_id: 'header_pricing', entry_id: entryId, outcome: 'success', plan_changed: true } },
     ]);
   } finally {
     fetchSpy.mockRestore();

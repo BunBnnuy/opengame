@@ -4,7 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SuperAgentArtifact } from '../../../shared/super-agent';
 import { I18nProvider } from '../i18n/I18n';
-import { ArtifactDeliverableCard, SupportingAssetRow } from './ArtifactDeliverableCard';
+import { bundledGames, communityGames } from '../motion/game/gameCatalog';
+import { ArtifactDeliverableCard } from './ArtifactDeliverableCard';
+import { SupportingAssetsSection } from './SupportingAssetsSection';
+import { gamePublishActions, gamePublishSessionFor, resetGamePublishStore } from './gamePublish/gamePublishStore';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -16,6 +19,7 @@ async function flush() {
 }
 
 afterEach(() => {
+  resetGamePublishStore();
   document.body.innerHTML = '';
   vi.restoreAllMocks();
 });
@@ -37,6 +41,8 @@ function renderCard(artifact: SuperAgentArtifact, handlers: Partial<Parameters<t
       <I18nProvider>
         <ArtifactDeliverableCard
           artifact={artifact}
+          previewGallery={handlers.previewGallery}
+          chatId={handlers.chatId}
           layout={handlers.layout}
           isActiveInViewer={handlers.isActiveInViewer}
           onOpenArtifactId={onOpenArtifactId}
@@ -96,6 +102,7 @@ describe('ArtifactDeliverableCard', () => {
 
     const text = container.querySelector('.om-sa-deliverable-actions')?.textContent ?? '';
     expect(text).toContain('Play');
+    expect(text).toContain('Publish');
     expect(text).toContain('Share');
     expect(text).toContain('Export ZIP');
 
@@ -316,6 +323,10 @@ describe('ArtifactDeliverableCard', () => {
   });
 
   it('plays supporting audio inline and previews supporting images in a lightbox without switching the Viewer', async () => {
+    vi.spyOn(HTMLImageElement.prototype, 'dispatchEvent').mockImplementation(function (this: HTMLImageElement, ev: Event) {
+      if (ev.type === 'error') return false;
+      return EventTarget.prototype.dispatchEvent.call(this, ev);
+    });
     const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
       this.dispatchEvent(new Event('play'));
       return Promise.resolve();
@@ -355,35 +366,380 @@ describe('ArtifactDeliverableCard', () => {
     await act(async () => {
       root.render(
         <I18nProvider initialLocale="en">
+          <SupportingAssetsSection
+            assets={[audioArtifact, imgArtifact]}
+            onOpenArtifactId={onOpenArtifactId}
+            onOpenInAssets={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    // Audio row shows compact BGM badge and cleaned model tooltip without raw account: prefix
+    const audioMain = container.querySelector<HTMLButtonElement>('.om-sa-audio-row .om-sa-audio-main')!;
+    expect(audioMain.title).toContain('Eleven Music v2');
+    expect(container.textContent).not.toContain('account:');
+
+    // Audio plays inline without invoking onOpenArtifactId
+    await act(async () => audioMain.click());
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+
+    // Image card opens lightbox with cleaned model subtitle without invoking onOpenArtifactId
+    const imgMain = container.querySelector<HTMLButtonElement>('.om-sa-visual-card[data-kind="asset-image"] .om-sa-visual-card-trigger')!;
+    expect(imgMain.title).toContain('GPT Image 2');
+    await act(async () => imgMain.click());
+    await flush();
+    expect(document.querySelector('.om-sa-lightbox-popup')).toBeTruthy();
+    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).toContain('GPT Image 2');
+    expect(document.querySelector<HTMLImageElement>('.om-sa-lightbox-img')?.src).toContain('/motion-api/assets/bg-1/versions/v-1/media');
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    expect(pauseSpy).toHaveBeenCalled();
+    container.remove();
+  });
+
+  it('opens and toggles the game publish wizard from the game deliverable card, and hides Publish on bundled templates', async () => {
+    const gameArtifact: SuperAgentArtifact = {
+      id: 'game:gold-jar',
+      kind: 'game-project',
+      title: 'Gold Jar',
+      subtitle: 'casual · Playable ad',
+      playableAd: true,
+      scenario: 'portrait',
+      projectId: 'gold-jar',
+      entry: 'index.html',
+      url: '/motion-api/games/gold-jar/play/index.html',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    const onOpenArtifactId = vi.fn();
+    const { container, root } = renderCard(gameArtifact, {
+      chatId: 'chat-game-1',
+      layout: 'hero',
+      isActiveInViewer: false,
+      onOpenArtifactId,
+    });
+    await flush();
+
+    const publishBtn = () => container.querySelector<HTMLButtonElement>('.om-sa-deliverable-publish-btn');
+    expect(publishBtn()).toBeTruthy();
+    expect(publishBtn()?.textContent).toContain('Publish');
+    expect(publishBtn()?.getAttribute('aria-pressed')).toBe('false');
+    expect(publishBtn()?.hasAttribute('data-active')).toBe(false);
+
+    // Clicking Publish when viewer is closed opens the publish session and opens the game artifact in the viewer
+    await act(async () => publishBtn()!.click());
+    expect(onOpenArtifactId).toHaveBeenCalledWith('game:gold-jar');
+    expect(gamePublishSessionFor('game:gold-jar')).toMatchObject({
+      open: true,
+      chatId: 'chat-game-1',
+      gameId: 'gold-jar',
+      gameTitle: 'Gold Jar',
+      orientation: 'portrait',
+      link: { targetId: 'gold-jar', filePath: 'index.html', title: 'Gold Jar' },
+    });
+
+    // When viewer is still closed (isActiveInViewer=false), clicking Publish keeps the session open and re-opens the viewer
+    onOpenArtifactId.mockClear();
+    await act(async () => publishBtn()!.click());
+    expect(onOpenArtifactId).toHaveBeenCalledWith('game:gold-jar');
+    expect(gamePublishSessionFor('game:gold-jar')?.open).toBe(true);
+
+    // Once active in viewer with publish session open, button reflects active state and toggles the panel closed on click
+    act(() => {
+      root.render(
+        <I18nProvider>
+          <ArtifactDeliverableCard
+            artifact={gameArtifact}
+            chatId="chat-game-1"
+            layout="hero"
+            isActiveInViewer
+            onOpenArtifactId={onOpenArtifactId}
+          />
+        </I18nProvider>,
+      );
+    });
+    expect(publishBtn()?.getAttribute('aria-pressed')).toBe('true');
+    expect(publishBtn()?.hasAttribute('data-active')).toBe(true);
+
+    onOpenArtifactId.mockClear();
+    await act(async () => publishBtn()!.click());
+    expect(gamePublishSessionFor('game:gold-jar')?.open).toBe(false);
+    expect(publishBtn()?.getAttribute('aria-pressed')).toBe('false');
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+
+    // Closing or reopening externally via store keeps the card button synced
+    await act(async () => gamePublishActions.reopen('game:gold-jar'));
+    expect(publishBtn()?.getAttribute('aria-pressed')).toBe('true');
+
+    act(() => root.unmount());
+    container.remove();
+
+    // Bundled template and community games are trial-only and must not expose Publish
+    expect(bundledGames.length).toBeGreaterThan(0);
+    const bundled = bundledGames[0]!;
+    const templateRender = renderCard({
+      id: `game:${bundled.id}`,
+      kind: 'game-project',
+      title: bundled.title,
+      projectId: bundled.id,
+      url: `/motion-api/games/${bundled.id}/play/index.html`,
+      createdAt: 1,
+      updatedAt: 2,
+    }, { layout: 'hero' });
+    expect(templateRender.container.querySelector('.om-sa-deliverable-publish-btn')).toBeNull();
+    act(() => templateRender.root.unmount());
+    templateRender.container.remove();
+
+    expect(communityGames.length).toBeGreaterThan(0);
+    const community = communityGames[0]!;
+    const communityRender = renderCard({
+      id: `game:${community.id}`,
+      kind: 'game-project',
+      title: community.title,
+      projectId: community.id,
+      url: community.playUrl,
+      createdAt: 1,
+      updatedAt: 2,
+    }, { layout: 'hero' });
+    expect(communityRender.container.querySelector('.om-sa-deliverable-publish-btn')).toBeNull();
+    act(() => communityRender.root.unmount());
+    communityRender.container.remove();
+  });
+
+  it('plays audio deliverable cards inline with exclusive playback and scrubber without opening the Viewer', async () => {
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'paused', { value: false, configurable: true });
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    });
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'paused', { value: true, configurable: true });
+      this.dispatchEvent(new Event('pause'));
+    });
+
+    const onOpenArtifactId = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const bgmArtifact: SuperAgentArtifact = {
+      id: 'asset:bgm-1',
+      kind: 'asset-audio',
+      title: 'Orbital Defense BGM',
+      subtitle: 'account:elevenlabs-music-v2',
+      assetId: 'bgm-1',
+      versionId: 'v-1',
+      url: '/motion-api/assets/bgm-1/versions/v-1/media',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const sfxArtifact: SuperAgentArtifact = {
+      id: 'asset:sfx-1',
+      kind: 'asset-audio',
+      title: 'Cannon Overload SFX',
+      subtitle: 'account:elevenlabs-sound-v3',
+      assetId: 'sfx-1',
+      versionId: 'v-1',
+      url: '/motion-api/assets/sfx-1/versions/v-1/media',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
           <div>
-            <SupportingAssetRow artifact={audioArtifact} onOpenArtifactId={onOpenArtifactId} onOpenInAssets={vi.fn()} />
-            <SupportingAssetRow artifact={imgArtifact} onOpenArtifactId={onOpenArtifactId} onOpenInAssets={vi.fn()} />
+            <ArtifactDeliverableCard artifact={bgmArtifact} onOpenArtifactId={onOpenArtifactId} onOpenInAssets={vi.fn()} />
+            <ArtifactDeliverableCard artifact={sfxArtifact} onOpenArtifactId={onOpenArtifactId} onOpenInAssets={vi.fn()} />
           </div>
         </I18nProvider>,
       );
     });
     await flush();
 
-    expect(container.textContent).toContain('Eleven Music v2');
-    expect(container.textContent).toContain('GPT Image 2');
-    expect(container.textContent).not.toContain('account:');
+    const cards = [...container.querySelectorAll<HTMLElement>('.om-sa-deliverable-card[data-kind="asset-audio"]')];
+    expect(cards).toHaveLength(2);
+    // Inline audio cards omit the right-chevron drill-in cue
+    expect(cards[0].querySelector('.om-sa-deliverable-open-cue')).toBeNull();
+    expect(cards[1].querySelector('.om-sa-deliverable-open-cue')).toBeNull();
 
-    // Audio plays inline without invoking onOpenArtifactId
-    const audioMain = container.querySelector<HTMLButtonElement>('.om-sa-supporting-row[data-kind="asset-audio"] .om-sa-supporting-main')!;
-    await act(async () => audioMain.click());
+    const firstPlayBtn = cards[0].querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!;
+    await act(async () => firstPlayBtn.click());
     expect(playSpy).toHaveBeenCalledTimes(1);
     expect(onOpenArtifactId).not.toHaveBeenCalled();
+    expect(cards[0].getAttribute('data-playing')).toBe('true');
+    expect(firstPlayBtn.textContent).toContain('Pause');
+    expect(cards[0].querySelector('.om-sa-deliverable-audio-player')).toBeTruthy();
+    expect(cards[0].querySelector('[data-odui-component="slider"]')).toBeTruthy();
 
-    // Image opens lightbox without invoking onOpenArtifactId
-    const imgMain = container.querySelector<HTMLButtonElement>('.om-sa-supporting-row[data-kind="asset-image"] .om-sa-supporting-main')!;
-    await act(async () => imgMain.click());
-    await flush();
-    expect(document.querySelector('.om-sa-lightbox-popup')).toBeTruthy();
-    expect(document.querySelector<HTMLImageElement>('.om-sa-lightbox-img')?.src).toContain('/motion-api/assets/bg-1/versions/v-1/media');
+    // Starting the second audio card pauses the first card exclusively
+    const secondPlayBtn = cards[1].querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!;
+    await act(async () => secondPlayBtn.click());
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(cards[0].getAttribute('data-playing')).toBeNull();
+    expect(cards[1].getAttribute('data-playing')).toBe('true');
     expect(onOpenArtifactId).not.toHaveBeenCalled();
 
     act(() => root.unmount());
-    expect(pauseSpy).toHaveBeenCalled();
+    container.remove();
+  });
+
+  it('previews image and video deliverable cards in a centered lightbox with zoom, gallery navigation, and Viewer escalation', async () => {
+    let allowManualError = false;
+    vi.spyOn(HTMLImageElement.prototype, 'dispatchEvent').mockImplementation(function (this: HTMLImageElement, ev: Event) {
+      if (ev.type === 'error' && !allowManualError) return false;
+      return EventTarget.prototype.dispatchEvent.call(this, ev);
+    });
+    const onOpenArtifactId = vi.fn();
+    const imgArtifact: SuperAgentArtifact = {
+      id: 'asset:img-1',
+      kind: 'asset-image',
+      title: 'Fleet Sprite Sheet',
+      subtitle: 'account:gpt-image-2',
+      assetId: 'img-1',
+      versionId: 'v-1',
+      url: '/motion-api/assets/img-1/versions/v-1/media',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const videoArtifact: SuperAgentArtifact = {
+      id: 'asset:vid-1',
+      kind: 'asset-video',
+      title: 'Launch Intro Clip',
+      subtitle: 'account:kling-v2',
+      assetId: 'vid-1',
+      versionId: 'v-1',
+      url: '/motion-api/assets/vid-1/versions/v-1/media',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    const { container, root } = renderCard(imgArtifact, {
+      previewGallery: [imgArtifact, videoArtifact],
+      onOpenArtifactId,
+    });
+    await flush();
+
+    // Image deliverable card omits drill-in chevron and opens lightbox instead of Viewer
+    expect(container.querySelector('.om-sa-deliverable-open-cue')).toBeNull();
+    const previewBtn = container.querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!;
+    await act(async () => previewBtn.click());
+    await flush();
+
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+    const popup = document.querySelector<HTMLElement>('.om-sa-lightbox-popup')!;
+    expect(popup).toBeTruthy();
+    expect(popup.hasAttribute('data-feedback-modal')).toBe(true);
+    expect(popup.querySelector('.om-sa-lightbox-image-frame')).toBeTruthy();
+    const lightboxImg = popup.querySelector<HTMLImageElement>('.om-sa-lightbox-img')!;
+    expect(lightboxImg.src).toContain('/motion-api/assets/img-1/versions/v-1/media');
+    expect(popup.querySelector('.om-sa-lightbox-counter')?.textContent).toBe('1/2');
+
+    // Zoom controls update readout and image transform
+    const zoomInBtn = popup.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    const resetZoomBtn = popup.querySelector<HTMLButtonElement>('.om-sa-lightbox-zoom-readout')!;
+    expect(resetZoomBtn.textContent).toBe('100%');
+    await act(async () => zoomInBtn.click());
+    expect(resetZoomBtn.textContent).toBe('125%');
+    await act(async () => resetZoomBtn.click());
+    expect(resetZoomBtn.textContent).toBe('100%');
+
+    // Failed image load shows recoverable error UI and Retry restores the image
+    await act(async () => {
+      allowManualError = true;
+      lightboxImg.dispatchEvent(new Event('error'));
+      allowManualError = false;
+    });
+    expect(popup.querySelector('.om-sa-lightbox-error')?.textContent).toContain('Could not load image preview');
+    const retryBtn = popup.querySelector<HTMLButtonElement>('.om-sa-lightbox-error button')!;
+    await act(async () => retryBtn.click());
+    expect(popup.querySelector('.om-sa-lightbox-img')).toBeTruthy();
+
+    // Next preview switches gallery item to the video clip inline inside the lightbox
+    const nextBtn = popup.querySelector<HTMLButtonElement>('button[aria-label="Next preview"]')!;
+    await act(async () => nextBtn.click());
+    await flush();
+    expect(popup.querySelector('.om-sa-lightbox-counter')?.textContent).toBe('2/2');
+    expect(popup.querySelector<HTMLVideoElement>('.om-sa-lightbox-video')?.getAttribute('src')).toContain('/motion-api/assets/vid-1/versions/v-1/media');
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+
+    // Open in Viewer escalates the currently viewed gallery item to the right-hand Viewer
+    const openViewerBtn = [...popup.querySelectorAll<HTMLButtonElement>('.om-sa-deliverable-btn')].find(btn =>
+      btn.textContent?.includes('Open in Viewer'),
+    )!;
+    await act(async () => openViewerBtn.click());
+    expect(onOpenArtifactId).toHaveBeenCalledWith('asset:vid-1');
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('preserves newly mounted video source when switching video to video or retrying a failed video in the lightbox', async () => {
+    const onOpenArtifactId = vi.fn();
+    const videoA: SuperAgentArtifact = {
+      id: 'asset:vid-a',
+      kind: 'asset-video',
+      title: 'Clip A',
+      assetId: 'vid-a',
+      versionId: 'v-1',
+      url: '/motion-api/assets/vid-a/versions/v-1/media',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const videoB: SuperAgentArtifact = {
+      id: 'asset:vid-b',
+      kind: 'asset-video',
+      title: 'Clip B',
+      assetId: 'vid-b',
+      versionId: 'v-1',
+      url: '/motion-api/assets/vid-b/versions/v-1/media',
+      createdAt: 3,
+      updatedAt: 4,
+    };
+
+    const { container, root } = renderCard(videoA, {
+      previewGallery: [videoA, videoB],
+      onOpenArtifactId,
+    });
+    await flush();
+
+    const playBtn = container.querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!;
+    await act(async () => playBtn.click());
+    await flush();
+
+    const popup = document.querySelector<HTMLElement>('.om-sa-lightbox-popup')!;
+    const firstVideo = popup.querySelector<HTMLVideoElement>('.om-sa-lightbox-video')!;
+    expect(firstVideo.getAttribute('src')).toContain('/motion-api/assets/vid-a/versions/v-1/media');
+
+    // Switch directly from video A to video B: old video releases without stripping the new video src
+    const nextBtn = popup.querySelector<HTMLButtonElement>('button[aria-label="Next preview"]')!;
+    await act(async () => nextBtn.click());
+    await flush();
+
+    const secondVideo = popup.querySelector<HTMLVideoElement>('.om-sa-lightbox-video')!;
+    expect(secondVideo).not.toBe(firstVideo);
+    expect(secondVideo.getAttribute('src')).toContain('/motion-api/assets/vid-b/versions/v-1/media');
+
+    // Trigger video load error and click Retry: retried video keeps its src intact
+    await act(async () => {
+      secondVideo.dispatchEvent(new Event('error'));
+    });
+    expect(popup.querySelector('.om-sa-lightbox-error')?.textContent).toContain('Could not load video preview');
+    const retryBtn = popup.querySelector<HTMLButtonElement>('.om-sa-lightbox-error button')!;
+    await act(async () => retryBtn.click());
+    await flush();
+
+    const retriedVideo = popup.querySelector<HTMLVideoElement>('.om-sa-lightbox-video')!;
+    expect(retriedVideo.getAttribute('src')).toContain('/motion-api/assets/vid-b/versions/v-1/media');
+    expect(onOpenArtifactId).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
     container.remove();
   });
 });

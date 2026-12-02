@@ -97,9 +97,10 @@ test('service refusals, lost replies and cancellation resolve with actionable er
   const result = await tool.execute(inputs[tool.name], { signal: controller.signal });
   assert.equal(result.error.code, 'ABORTED'); assert.equal(result.error.applied, 'unknown');
   const unavailable = buildOpenMotionWebMcpTools(async () => Response.json({ error: 'Prepare the runtime',
-    code: 'NATIVE_RUNTIME_NOT_READY', applied: false, runtime: { components: ['ffmpeg'] } }, { status: 409 }))[0];
+    code: 'NATIVE_RUNTIME_NOT_READY', applied: false, retryable: true, retryAfterMs: 3000, runtime: { components: ['ffmpeg'] } }, { status: 409 }))[0];
   const refused = await unavailable.execute(inputs[unavailable.name]);
   assert.equal(refused.error.code, 'NATIVE_RUNTIME_NOT_READY'); assert.equal(refused.error.applied, false);
+  assert.equal(refused.error.retryable, true); assert.equal(refused.error.retryAfterMs, 3000);
   assert.deepEqual(refused.runtime, { components: ['ffmpeg'] });
 });
 
@@ -130,3 +131,15 @@ test('WebMCP calls share HTTP project history, request deduplication and stale-w
   assert.equal(history.versions.length, 3);
   assert.ok(history.versions.some((v: any) => v.versionId === saved.version.versionId));
 }, false));
+
+test('WebMCP normalizes optional null fields before validation just like MCP and Phase1', async () => {
+  const sent: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  const tools = buildOpenMotionWebMcpTools(async (_url, init) => {
+    sent.push(JSON.parse(String(init?.body)));
+    return Response.json({ ok: true });
+  });
+  const assetsTool = tools.find(tool => tool.name === 'openmotion_assets_use')!;
+  const res = await assetsTool.execute({ action: 'list', query: null, modality: '', limit: null });
+  assert.deepEqual(res, { ok: true });
+  assert.deepEqual(sent, [{ name: 'openmotion_assets_use', arguments: { action: 'list' } }]);
+});

@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { nativeComponents, runFile, sha256, writeAtomic, writeJSON } from './runtime-assets.mjs';
 import assert from 'node:assert/strict';
 import { PUPPETEER_REVISIONS } from 'puppeteer-core';
-import { releaseProfile } from '../shared/mcp-registry.ts';
 import { distributionFiles } from './distribution.ts';
 import { welcomeSharedAssets } from '../template-library.ts';
 import { packageTemplateConfig } from '../shared/template-config.ts';
@@ -13,6 +12,8 @@ import { checkVisionLock } from './vision-runtime.mjs';
 import { checkReleaseVersion, releaseTemplateEnvironment } from './release-version.mjs';
 import { onboardingSourceFiles } from '../shared/onboarding-templates.ts';
 import { buildGameTemplateBundles, offlineGame } from './game-template-publication.ts';
+import { resolvePublicSkillRef } from './install-public-skill.ts';
+import { resolveNodeProductId } from '../shared/product-identity.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // GitHub serves the full showcase. npm ships the application and its technical documentation.
@@ -89,8 +90,9 @@ export async function packageNpm(output = path.join(root, 'dist/npm-local'), ver
   // Also validate direct function/CLI callers that skipped the npm build wrapper.
   loadTemplatePresentation();
   version ??= pkg.version + '-local.1';
+  const npmProfile = 'opendesign';
   const { mcpRegistry } = await import('../mcp.ts');
-  const registry = mcpRegistry();
+  const registry = mcpRegistry(npmProfile);
   await mkdir(output, { recursive: true });
   assert.equal((await readdir(output)).length, 0, 'Use a new output directory; artifacts are immutable');
   const temporary = await mkdtemp(path.join(output, '.build-'));
@@ -98,6 +100,7 @@ export async function packageNpm(output = path.join(root, 'dist/npm-local'), ver
     const application = path.join(temporary, 'application'), installer = path.join(temporary, 'installer');
     await mkdir(application); await mkdir(path.join(installer, 'scripts'), { recursive: true });
     const commit = (await runFile('git', ['rev-parse', 'HEAD'], { cwd: root })).trim();
+    const publicSkillRef = await resolvePublicSkillRef(root);
     const gameCards = new Set();
     const gamesRoot = path.join(root, 'templates/games');
     const games = await buildGameTemplateBundles(gamesRoot);
@@ -107,7 +110,7 @@ export async function packageNpm(output = path.join(root, 'dist/npm-local'), ver
       gameCards.add(prefix + 'game.json');
       if (card.cover && !/^(?:[a-z]+:|\/)/i.test(card.cover)) gameCards.add(prefix + card.cover);
     }
-    const files = await distributionFiles(releaseProfile, file => !isShowcaseAsset(file) && (!bundleRuntime || !file.endsWith('.map'))
+    const files = await distributionFiles(npmProfile, file => !isShowcaseAsset(file) && (!bundleRuntime || !file.endsWith('.map'))
       && (!file.startsWith('templates/games/') || file.startsWith(`templates/games/${offlineGame}/`) || gameCards.has(file)));
     const localPaths = new Set(files);
     for (const file of files) {
@@ -128,11 +131,12 @@ export async function packageNpm(output = path.join(root, 'dist/npm-local'), ver
       }
     }
     await writeJSON(path.join(application, 'shared/template-config.json'), templateConfig);
+    await writeJSON(path.join(application, 'shared/mcp-release.json'), { profile: npmProfile });
     const gameTemplates = { schemaVersion: 1, games };
     await writeJSON(path.join(application, 'templates/game-downloads.json'), gameTemplates);
-    await writeJSON(path.join(application, 'shared/build-info.json'), { commit });
+    await writeJSON(path.join(application, 'shared/build-info.json'), { commit, product: resolveNodeProductId() });
     const skills = (await readdir(path.join(application, 'skills'))).sort();
-    for (const name of ['runtime-assets.mjs', 'npm-runtime.mjs', 'npm-hosts.mjs', 'npm-installer.mjs', 'check-installed-mcp.mjs', 'mcp-client.mjs', 'diagnostics.mjs', 'diagnostic-redaction.mjs', 'zip.mjs']) await cp(path.join(root, 'scripts', name), path.join(installer, 'scripts', name));
+    for (const name of ['runtime-assets.mjs', 'npm-runtime.mjs', 'npm-hosts.mjs', 'workbuddy-config.mjs', 'npm-installer.mjs', 'check-installed-mcp.mjs', 'mcp-client.mjs', 'diagnostics.mjs', 'diagnostic-redaction.mjs', 'zip.mjs']) await cp(path.join(root, 'scripts', name), path.join(installer, 'scripts', name));
     // Node cannot strip TypeScript inside node_modules. Ship generated JavaScript
     // for this outer npm entry; the application retains the TypeScript source.
     await writeAtomic(path.join(installer, 'scripts/install-public-skill.mjs'),
@@ -169,13 +173,22 @@ export async function packageNpm(output = path.join(root, 'dist/npm-local'), ver
     const archive = path.join(output, `openmotion-application-${pkg.version}${templateConfig.environment === 'dev' ? '-dev' : ''}.tar.${bundleRuntime ? 'xz' : 'gz'}`);
     await runFile(process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32/tar.exe') : 'tar', [bundleRuntime ? '-cJf' : '-czf', archive, '-C', application, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
     const manifest = { schemaVersion: 1, version: pkg.version, format: 'npm', templateEnvironment: templateConfig.environment,
-      commit, gameTemplates, run: process.env.GITHUB_RUN_ID || null, attempt: process.env.GITHUB_RUN_ATTEMPT || '1',
+      commit, publicSkillRef, gameTemplates, run: process.env.GITHUB_RUN_ID || null, attempt: process.env.GITHUB_RUN_ATTEMPT || '1',
       application: { url: './' + path.basename(archive), sha256: await sha256(archive) },
       ...(bundledDependencies ? { bundledDependencies } : {}),
       locks: { npm: await sha256(path.join(application, 'package-lock.json')), native: await sha256(path.join(root, 'scripts/runtime-lock.json')) },
-      mcp: { profile: registry.profile, tools: registry.tools.map(tool => tool.name),
-        optionalExtensions: registry.profile === 'phase1' ? [{ name: 'openmotion_show_template_recommendations',
-          capability: 'io.modelcontextprotocol/ui', mimeType: 'text/html;profile=mcp-app' }] : [] }, skills, runtime };
+      mcp: {
+        profile: registry.profile,
+        tools: registry.tools.map(tool => tool.name),
+        optionalExtensions: registry.profile === 'opendesign'
+          ? [
+            { name: 'opendesign_show_templates', capability: 'io.modelcontextprotocol/ui', mimeType: 'text/html;profile=mcp-app' },
+            { name: 'opendesign_show_video', capability: 'io.modelcontextprotocol/ui', mimeType: 'text/html;profile=mcp-app' },
+          ]
+          : registry.profile === 'phase1'
+            ? [{ name: 'openmotion_show_template_recommendations', capability: 'io.modelcontextprotocol/ui', mimeType: 'text/html;profile=mcp-app' }]
+            : [],
+      }, skills, runtime };
     // The embedded manifest omits the containing tgz's identity to avoid a self-hash cycle.
     await mkdir(path.join(installer, 'payload'));
     await cp(archive, path.join(installer, 'payload', path.basename(archive)));

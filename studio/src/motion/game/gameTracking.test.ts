@@ -61,12 +61,14 @@ it('labels external community games and drops ids the schema cannot admit', () =
 it('admits every cloud-share result shape', () => {
   const entryId = crypto.randomUUID();
   for (const properties of [
-    { publish_target: 'game', action: 'publish', outcome: 'success', copied: true, publish_attempt_id: crypto.randomUUID() },
-    { publish_target: 'design', action: 'resume', outcome: 'failure', error_kind: 'auth_required', publish_attempt_id: crypto.randomUUID() },
-    { publish_target: 'html', action: 'sign_in', outcome: 'cancelled', publish_attempt_id: crypto.randomUUID() },
-    { publish_target: 'game', action: 'sign_in', outcome: 'success', publish_attempt_id: crypto.randomUUID(), hook_id: 'game_publish_signin', entry_id: entryId },
+    { publish_target: 'game', action: 'publish', outcome: 'success', copied: true, publish_attempt_id: crypto.randomUUID(), account_state: 'signed_in', is_guest: false },
+    { publish_target: 'game', action: 'publish', outcome: 'success', copied: true, publish_attempt_id: crypto.randomUUID(), account_state: 'signed_out', is_guest: true },
+    { publish_target: 'design', action: 'resume', outcome: 'failure', error_kind: 'auth_required', publish_attempt_id: crypto.randomUUID(), account_state: 'reauth_required', is_guest: true },
+    { publish_target: 'html', action: 'sign_in', outcome: 'cancelled', publish_attempt_id: crypto.randomUUID(), account_state: 'authorizing', is_guest: false },
+    { publish_target: 'game', action: 'sign_in', outcome: 'success', publish_attempt_id: crypto.randomUUID(), account_state: 'unknown', hook_id: 'game_publish_signin', entry_id: entryId },
   ]) expect(validProperties(studioEvents, 'web_publish_result', properties)).toBe(true);
   expect(validProperties(studioEvents, 'web_publish_result', { publish_target: 'game', action: 'publish', outcome: 'success', publish_attempt_id: crypto.randomUUID(), url: 'https://example.com' })).toBe(false);
+  expect(validProperties(studioEvents, 'web_publish_result', { publish_target: 'game', action: 'publish', outcome: 'success', publish_attempt_id: crypto.randomUUID(), account_state: 'guest' })).toBe(false);
   expect(validProperties(studioEvents, 'ui_click', { page_name: 'creative_studio', area: 'web_publish', element: 'open_publish', publish_target: 'motion' })).toBe(true);
   expect(validProperties(studioEvents, 'surface_view', { page_name: 'creative_studio', area: 'entitlement_gate', element: 'gate_card', hook_id: 'game_publish_signin', publish_target: 'game' })).toBe(true);
   expect(validProperties(studioEvents, 'entitlement_refresh_result', { page_name: 'settings', hook_id: 'settings_subscription', entry_id: entryId, outcome: 'success', plan_changed: true })).toBe(true);
@@ -103,6 +105,44 @@ it('reports Game detail/handoff exposures, trailer actions, and Assets game entr
   ]);
   expect(of('ui_click').filter(row => row.page_name === 'assets').map(row => row.element)).toEqual([
     'open_game', 'view_all_games', 'open_game_studio',
+  ]);
+  expectAdmitted();
+});
+
+it('reports leaderboard exposure and clicks with the board, data source and rank', () => {
+  sent.length = 0;
+  tracking.reportLeaderboardShown({ id: 'social', data: 'live' });
+  tracking.reportLeaderboardClick({ id: 'hot', data: 'mock' }, 3, card());
+  expect(of('surface_view')).toEqual([expect.objectContaining({ area: 'game_leaderboard', element: 'leaderboard', leaderboard_id: 'social', leaderboard_data: 'live' })]);
+  const [click] = of('ui_click');
+  expect(click).toEqual(expect.objectContaining({ area: 'game_leaderboard', element: 'open_game', leaderboard_id: 'hot', leaderboard_data: 'mock', position: 3, game_id: 'tennis-go-wild' }));
+  expect(JSON.stringify(click)).not.toContain('Secret Title');
+  tracking.reportLeaderboardTabShown();
+  tracking.reportLeaderboardChipClick({ id: 'monetize', data: 'curated' });
+  tracking.reportLeaderboardRemix({ id: 'market_trends', data: 'live' }, 1, card());
+  tracking.reportLeaderboardRegionChange('cn');
+  tracking.reportLeaderboardOpportunityClick('stone-gacha', 1);
+  expect(of('surface_view').at(-1)).toEqual(expect.objectContaining({ area: 'game_leaderboard', element: 'library' }));
+  expect(of('ui_click').slice(-4)).toEqual([
+    expect.objectContaining({ area: 'game_leaderboard', element: 'collection_tab', leaderboard_id: 'monetize', leaderboard_data: 'curated' }),
+    expect.objectContaining({ area: 'game_leaderboard', element: 'remix_game', leaderboard_id: 'market_trends', leaderboard_data: 'live', position: 1, game_id: 'tennis-go-wild' }),
+    expect.objectContaining({ area: 'game_leaderboard', element: 'filter_option', filter_value: 'cn' }),
+    expect.objectContaining({ area: 'game_leaderboard', element: 'try_prompt', leaderboard_id: 'opportunities', leaderboard_data: 'live', position: 1, filter_value: 'stone-gacha' }),
+  ]);
+  expectAdmitted();
+});
+
+it('reports the earnings news exposure and source clicks without names, amounts or links', () => {
+  const template = card({ id: 'flappy-pixel-bird' });
+  tracking.reportGameNewsShown(template, 2, false);
+  tracking.reportGameNewsSourceClick(template, { id: 'flappy-bird-dong-nguyen-2014', sourceType: 'reported' }, 0);
+  tracking.reportGameNewsSourceClick(template, { id: 'sample-flappy-pixel-bird', sourceType: 'primary', sample: true }, 1);
+  expect(of('surface_view')).toEqual([
+    expect.objectContaining({ area: 'game_news', element: 'news', game_id: 'flappy-pixel-bird', news_item_count: 2, news_sample: false }),
+  ]);
+  expect(of('ui_click')).toEqual([
+    expect.objectContaining({ area: 'game_news', element: 'open_news_source', news_item_id: 'flappy-bird-dong-nguyen-2014', news_source_type: 'reported', news_sample: false, position: 0 }),
+    expect.objectContaining({ news_item_id: 'sample-flappy-pixel-bird', news_source_type: 'sample', news_sample: true, position: 1 }),
   ]);
   expectAdmitted();
 });

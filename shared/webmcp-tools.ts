@@ -1,10 +1,25 @@
 import { ToolInputError } from './tool-input-error.ts';
-import { phase1Tools, validateInput } from './phase1-tools.ts';
+import { normalizeToolInput, phase1Tools, validateInput } from './phase1-tools.ts';
 import { assetReadToolResult } from './asset-library.ts';
 
-function failure(message: string, applied: boolean | 'unknown', fallback = 'WEBMCP_CALL_FAILED', validation?: { invalid_field?: string; validation_rule?: string }) {
+function failure(
+  message: string,
+  applied: boolean | 'unknown',
+  fallback = 'WEBMCP_CALL_FAILED',
+  details?: { invalid_field?: string; validation_rule?: string; retryable?: unknown; retryAfterMs?: unknown },
+) {
   const code = /^([A-Z][A-Z_]+)(?::|$)/.exec(message)?.[1] ?? fallback;
-  return { isError: true, error: { code, message, applied, ...(validation?.invalid_field ? { invalid_field: validation.invalid_field, validation_rule: validation.validation_rule } : {}) } };
+  return {
+    isError: true,
+    error: {
+      code,
+      message,
+      applied,
+      ...(typeof details?.retryable === 'boolean' ? { retryable: details.retryable } : {}),
+      ...(typeof details?.retryAfterMs === 'number' ? { retryAfterMs: details.retryAfterMs } : {}),
+      ...(details?.invalid_field ? { invalid_field: details.invalid_field, validation_rule: details.validation_rule } : {}),
+    },
+  };
 }
 
 /** Page registration reuses the public contract and the existing service authority. */
@@ -20,8 +35,9 @@ export function buildOpenMotionWebMcpTools(request: (url: string, init?: Request
       let dispatched = false;
       try {
         options?.signal.throwIfAborted();
-        validateInput(tool.inputSchema, input);
-        const body = JSON.stringify({ name: tool.name, arguments: input });
+        const normalized = normalizeToolInput(tool.inputSchema, input);
+        validateInput(tool.inputSchema, normalized);
+        const body = JSON.stringify({ name: tool.name, arguments: normalized });
         dispatched = true;
         const response = await request('/motion-api/phase1/call', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: options?.signal,
@@ -30,7 +46,7 @@ export function buildOpenMotionWebMcpTools(request: (url: string, init?: Request
         const { _upgradeLinkResult: _ignored, ...result } = await response.json();
         if (!response.ok) return { ...result, ...failure(typeof result.error === 'string' ? result.error : `HTTP ${response.status}`,
           typeof result.applied === 'boolean' ? result.applied : 'unknown', result.code ?? 'WEBMCP_CALL_FAILED', result) };
-        return (tool.name === 'openmotion_assets_use' || tool.name === 'openmotion_asset_manage') && (input as { action?: string }).action === 'read'
+        return (tool.name === 'openmotion_assets_use' || tool.name === 'openmotion_asset_manage') && (normalized as { action?: string }).action === 'read'
           ? assetReadToolResult(result) : result;
       } catch (error) {
         return failure(error instanceof Error ? error.message : String(error), dispatched ? 'unknown' : false,

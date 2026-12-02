@@ -1,5 +1,7 @@
 import { trackMotion } from '../studio/src/motion/tracking.ts';
 import { beginStudioIo } from '../studio/src/telemetry/ioRecovery.ts';
+import type { EventFields } from '../tracking/core.ts';
+import type { omEvents } from '../tracking/events.ts';
 
 // Compile-only calls: this function must never execute or emit events.
 function studioContract() {
@@ -58,3 +60,71 @@ function studioContract() {
   void trackMotion('ui_click', { page_name: 'settings', area: 'account', element: 'manage_subscription', entry_from: 'PRIVATE_ENTRY' });
 }
 void studioContract;
+
+type SuperAgentTurnResult = EventFields<typeof omEvents['super_agent_turn_result']>;
+// Compile-only: worker Super Agent turn results admit closed failure attribution and a code-only signature.
+function superAgentTurnResultContract() {
+  const base = {
+    runtime_kind: 'local-direct', engine: 'codex', permission_mode: 'auto', outcome: 'failed',
+    duration_ms: 1, tool_call_count: 0, approval_count: 0, artifact_count: 0,
+  } as const;
+  const attributed: SuperAgentTurnResult = {
+    ...base, error_code: 'TURN_FAILED', error_domain: 'user_env', error_detail: 'quota_exhausted', error_signature: 'exit_1',
+  };
+  const upstream: SuperAgentTurnResult = { ...base, error_code: 'NETWORK_ERROR', error_domain: 'external_upstream', error_detail: 'upstream_server_error' };
+  const context: SuperAgentTurnResult = { ...base, error_code: 'MODEL_ERROR', error_domain: 'client', error_detail: 'model_context_limit' };
+  // @ts-expect-error error_detail is a closed set; raw stderr text is not one.
+  const rawDetail: SuperAgentTurnResult = { ...base, error_detail: 'Invalid API key sk-123' };
+  // @ts-expect-error error_code is a closed set.
+  const rawCode: SuperAgentTurnResult = { ...base, error_code: 'RAW_STDERR' };
+  // @ts-expect-error The signature is a string code, not a number.
+  const numericSignature: SuperAgentTurnResult = { ...base, error_signature: 1 };
+  return [attributed, upstream, context, rawDetail, rawCode, numericSignature];
+}
+void superAgentTurnResultContract;
+
+type SourceUpdateCheckResultEvent = EventFields<typeof omEvents['source_update_check_result']>;
+type SourceUpdateApplyResultEvent = EventFields<typeof omEvents['source_update_apply_result']>;
+function sourceUpdateTelemetryContract() {
+  const check: SourceUpdateCheckResultEvent = {
+    trigger: 'studio_notice',
+    status: 'update_available',
+    automatic: true,
+    update_available: true,
+    pending_apply: false,
+    reason: 'none',
+    duration_ms: 420,
+    from_commit: 'bdf0223',
+    remote_commit: '3c2e172',
+  };
+  const apply: SourceUpdateApplyResultEvent = {
+    trigger: 'mcp_background',
+    status: 'updated',
+    automatic: true,
+    updated: true,
+    rolled_back: false,
+    duration_ms: 14200,
+    fetch_ms: 1800,
+    deps_ms: 0,
+    build_ms: 11200,
+    from_commit: 'bdf0223',
+    to_commit: '3c2e172',
+    changed_file_count: 12,
+    dirty_file_count: 0,
+    skill_changed: true,
+    mcp_schema_changed: false,
+    deps_installed: false,
+    studio_rebuilt: true,
+    restarted: true,
+    restart_deferred: false,
+    failure_stage: 'none',
+    error_kind: 'none',
+    npm_registry_kind: 'npmmirror',
+  };
+  // @ts-expect-error failure_stage is a closed enum; raw stderr is not admitted.
+  const badStage: SourceUpdateApplyResultEvent = { ...apply, failure_stage: 'EBUSY unlink C:\\repo\\node_modules' };
+  // @ts-expect-error status is a closed enum.
+  const badStatus: SourceUpdateCheckResultEvent = { ...check, status: 'raw_git_error' };
+  return [check, apply, badStage, badStatus];
+}
+void sourceUpdateTelemetryContract;

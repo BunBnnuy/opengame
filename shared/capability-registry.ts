@@ -38,9 +38,9 @@ export type CapabilityExecutor =
   | {
       kind: 'prompt-preset';
       providers: readonly string[];
-      models: readonly string[];
+      models?: readonly string[];
       modelRequires?: CapabilityModelRequirement;
-      recommendedModel: string;
+      recommendedModel?: string;
       mode?: 'text-to-image' | 'text-to-video' | 'text-to-audio' | 'text-to-speech';
       defaultParameters?: Record<string, unknown>;
       defaultDuration?: number;
@@ -353,9 +353,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'],
       modelRequires: 'image-transparent-background',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
       defaultParameters: { background: 'transparent' },
     },
@@ -375,9 +373,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-multi-reference',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
     },
   },
@@ -396,9 +392,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['seedream-5.5', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-edit',
-      recommendedModel: 'seedream-5.5',
       mode: 'text-to-image',
     },
   },
@@ -418,9 +412,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-multi-reference',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
     },
   },
@@ -555,9 +547,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
     },
   },
@@ -576,9 +566,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
       defaultDuration: 10,
     },
@@ -598,9 +586,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
       forceAudio: true,
     },
@@ -944,7 +930,7 @@ export function capabilitySupportsModel(capability: CapabilityDefinition, model:
     if (capability.executor.modelRequires) {
       return matchesModelRequirement(capability.executor.modelRequires, model);
     }
-    return capability.executor.models.includes(model.modelId);
+    return capability.executor.models?.includes(model.modelId) ?? false;
   }
   if (capability.executor.kind === 'dedicated-model') {
     if (!capability.executor.providers.includes(model.provider)) return false;

@@ -1,14 +1,18 @@
+import { classifyRenderFailure } from '../shared/render-failure.ts';
 import test from 'node:test';
 import { legacyToolName } from '../shared/public-names.mjs';
 import assert from 'node:assert/strict';
-import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createTracker, deviceContext, validProperties } from '../tracking/core.ts';
-import { createNodeTracking, createPosthogSender, loadIdentity } from '../tracking/node.ts';
+import { createNodeTracking, createPosthogSender, loadIdentity, parsePosthogEndpoint } from '../tracking/node.ts';
+import { APP_COMMIT, normalizeAppCommit, resolveAppCommit, resolveFullAppCommit } from '../shared/build-info.ts';
+import { buildUnifiedAiGenerationEvent } from '../shared/session-trace-common.ts';
 import { omEvents, studioEvents, superAgentFeedbackReasons } from '../tracking/events.ts';
 import { SUPER_AGENT_FEEDBACK_REASONS } from '../shared/super-agent.ts';
-import { assetActions, gameResultStatusIsLifecycle, gameToolFields, toolFailureFields, toolInputFields } from '../tracking/tool-fields.ts';
+import { assetActions, gameResultStatusIsLifecycle, gameToolFields, superAgentError, superAgentErrorAttribution, superAgentErrorCodes, superAgentErrorSignature, superAgentFailedStages, toolFailureFields, toolInputFields } from '../tracking/tool-fields.ts';
 import { closeTracking, createAppTracking, saveTrackingPreference, trackingError } from '../shared/tracking.ts';
 import { Phase1Service } from '../phase1.ts';
 import { cancelExport, renderNext, technicalCheckResult, trackExportTerminal } from '../server.ts';
@@ -27,6 +31,21 @@ function packet(): PendingEvent {
 }
 const core = (send: Parameters<typeof createTracker>[0]['send'], maxQueue = 64) =>
   createTracker({ registry: omEvents, entrypoint: 'mcp', enabled: true, flushIntervalMs: 0, maxQueue, send });
+
+async function withTelemetryEnvUnlocked<T>(fn: () => Promise<T>): Promise<T> {
+  const prevTelemetry = process.env.OPENMOTION_TELEMETRY;
+  const prevDnt = process.env.DO_NOT_TRACK;
+  delete process.env.OPENMOTION_TELEMETRY;
+  delete process.env.DO_NOT_TRACK;
+  try {
+    return await fn();
+  } finally {
+    if (prevTelemetry === undefined) delete process.env.OPENMOTION_TELEMETRY;
+    else process.env.OPENMOTION_TELEMETRY = prevTelemetry;
+    if (prevDnt === undefined) delete process.env.DO_NOT_TRACK;
+    else process.env.DO_NOT_TRACK = prevDnt;
+  }
+}
 
 test('Studio event types reject Node-only events and invalid semantic fields', () => {
   execFileSync(process.execPath, [path.join(pluginRoot, 'node_modules/typescript/bin/tsc'),
@@ -174,6 +193,11 @@ test('tool dimensions use only the published actions, defaults and schema field 
   }
 });
 
+test('clip selection failures retain their field and rule without logging clip names', () => {
+  const failure = { code: 'INVALID_ARGUMENT', invalid_field: 'animation', validation_rule: 'invalid_enum', availableAnimations: ['private'] };
+  assert.deepEqual(toolFailureFields(failure), { error_code: 'INVALID_ARGUMENT', invalid_field: 'animation', validation_rule: 'invalid_enum' });
+});
+
 test('nested tool inputs identify missing fields and invalid operation or command names', () => {
   const schema = phase1Tools.find(tool => tool.name === 'openmotion_assets_use')!.inputSchema;
   for (const [args, field, rule] of [
@@ -214,6 +238,31 @@ test('review comment tracking keeps closed action and error fields without revie
     assert.deepEqual(normalized, { error_code: code });
     assert(validProperties(omEvents, 'mcp_tool_finished', { tool_name: legacyToolName('openmotion_manage_project'), accepted: true, call_id: crypto.randomUUID(), action: 'comments', outcome: 'failure', duration_ms: 1, ...normalized }));
   }
+});
+
+test('scenario type-discriminated refs/outputs and skillId failures keep granular telemetry fields and SKILL_NOT_FOUND', () => {
+  const assetsSchema = phase1Tools.find(tool => tool.name === 'openmotion_assets_use')!.inputSchema;
+  const skillSchema = phase1Tools.find(tool => tool.name === 'openmotion_get_skill')!.inputSchema;
+  const runId = crypto.randomUUID();
+  const baseScenario = { runId, expectedRevision: 1, requestId: 'req-1' };
+
+  for (const [schema, toolName, args, field, rule] of [
+    [assetsSchema, legacyToolName('openmotion_assets_use'), { action: 'scenario', scenario: { command: 'add_pool', ...baseScenario, items: [{ source: 'agent', ref: { type: 'asset' } }] } }, 'scenario.items[].ref.assetId', 'missing'],
+    [assetsSchema, legacyToolName('openmotion_assets_use'), { action: 'scenario', scenario: { command: 'add_pool', ...baseScenario, items: [{ source: 'agent', ref: { type: 'unknown' } }] } }, 'scenario.items[].ref.type', 'invalid_enum'],
+    [assetsSchema, legacyToolName('openmotion_assets_use'), { action: 'scenario', scenario: { command: 'add_iteration', ...baseScenario, stepId: 'step-1', iteration: { source: 'agent', outputs: [{ type: 'pool' }] } } }, 'scenario.iteration.outputs[].poolItemId', 'missing'],
+    [skillSchema, legacyToolName('openmotion_get_skill'), {}, 'skillId', 'missing'],
+  ] as const) {
+    assert.throws(() => validateInput(schema, args), error => {
+      const normalized = toolFailureFields(error);
+      assert.deepEqual(normalized, { error_code: 'INVALID_ARGUMENT', invalid_field: field, validation_rule: rule });
+      assert(validProperties(omEvents, 'mcp_tool_finished', { tool_name: toolName, accepted: false, call_id: crypto.randomUUID(), outcome: 'failure', duration_ms: 1, ...normalized }));
+      return true;
+    });
+  }
+
+  const skillNotFound = toolFailureFields(Object.assign(new Error('SKILL_NOT_FOUND: PRIVATE'), { code: 'SKILL_NOT_FOUND' }));
+  assert.deepEqual(skillNotFound, { error_code: 'SKILL_NOT_FOUND' });
+  assert(validProperties(omEvents, 'mcp_tool_finished', { tool_name: 'motion_get_skill', accepted: true, call_id: crypto.randomUUID(), outcome: 'failure', duration_ms: 5, ...skillNotFound }));
 });
 
 test('bounded queue rejects private properties, preserves UUID/time on retries and serializes flushes', async () => {
@@ -491,9 +540,7 @@ test('worker reports a real terminal render failure once, separately from queue 
   assert.deepEqual(terminal[0].host_context, host);
   assert.equal(events.filter(event => event.event === 'task_terminal').length, 1);
   const queue = events.filter(event => ['queue_snapshot', 'worker_heartbeat'].includes(event.event));
-  assert.deepEqual(queue.map(event => event.event), ['queue_snapshot', 'worker_heartbeat']);
-  assert.deepEqual(queue.map(event => event.entrypoint), ['worker', 'worker'], 'queue evidence is worker-attributed, not MCP-attributed');
-  assert.equal(queue[0].properties.queued_count, 1);
+  assert.deepEqual(queue, [], 'queue_snapshot and worker_heartbeat are no longer emitted by the local worker');
   assert.equal(events.filter(event => event.event === 'check_completed').length, 0, 'legacy exports have no version-bound quality check');
   assert.equal((await store.get()).revision, current.revision);
   assert.equal(terminal[0].properties.technical_check, 'unknown');
@@ -639,9 +686,10 @@ test('provider setup handoff tracks MCP entries exclusively without counting Web
   }
 }));
 
-test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and HTTP calls', t => fixture(async store => {
+test('upgrade links track one result per stdio and HTTP MCP inspect, excluding WebMCP calls', t => withTelemetryEnvUnlocked(() => fixture(async store => {
   const { rpc } = await import('../mcp.ts');
   const { gatewayFor } = await import('../gateway/service.ts');
+  const { attributedEntryIdFor, PRODUCT_ID } = await import('../shared/product-identity.ts');
   const events: PendingEvent[] = [];
   const tracking = core(async batch => { events.push(...batch); return 'accepted'; });
   store.tracking = tracking;
@@ -660,13 +708,15 @@ test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and
   const upgradeEvents = () => events.filter(event => event.event === 'upgrade_link_result');
   const fetcher = t.mock.fn(async () => { throw new Error('Must not request account intents'); });
   gateway.account.options.fetcher = fetcher;
-  const checkUpgrade = (upgrade: { url: string; entryId: string }) => {
-    const params = new URL(upgrade.url).searchParams;
-    assert.match(params.get('od_entry_id')!, /^opengame-/);
-    assert.equal(params.get('od_entry_id')!.slice('opengame-'.length), upgrade.entryId);
-    assert.equal(params.get('utm_source'), 'opengame');
-    assert.equal(params.get('utm_medium'), 'agent');
-    assert.equal(params.has('intentId'), false);
+  const checkUpgrade = (upgrade: { url: string; entryId: string }, expected: { channel: 'mcp_stdio' | 'mcp_http'; host: string; touchpoint: string }) => {
+    const parsed = new URL(upgrade.url);
+    assert.equal(parsed.origin, 'https://open-design.ai');
+    assert.equal(parsed.pathname, '/pricing/');
+    assert.equal(parsed.searchParams.get('od_origin'), PRODUCT_ID);
+    assert.equal(parsed.searchParams.get('od_entry_id'), attributedEntryIdFor(PRODUCT_ID, upgrade.entryId));
+    assert.equal(parsed.searchParams.get('od_entry_source'), expected.touchpoint);
+    assert.ok(Number.isFinite(Date.parse(parsed.searchParams.get('od_entry_at') ?? '')));
+    assert.equal(parsed.searchParams.get('od_placement_id'), `${expected.channel}__${expected.host}__unknown__all`);
     assert.equal(fetcher.mock.callCount(), 0);
   };
   try {
@@ -676,27 +726,47 @@ test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and
       const before = upgradeEvents().length;
       const web: any = await callPhase1({ name: 'openmotion_media_use', arguments: { action: 'inspect' } });
       assert.ok(web.upgrade);
-      checkUpgrade(web.upgrade);
+      checkUpgrade(web.upgrade, { channel: 'mcp_stdio', host: 'unknown', touchpoint: `agent_media_upgrade_${tier}` });
       assert.equal(Object.hasOwn(web, '_upgradeLinkResult'), false);
+      await tracking.flush();
+      assert.equal(upgradeEvents().length, before);
+
       const remote = await http('/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
         jsonrpc: '2.0', id: tier, method: 'tools/call', params: { name: 'openmotion_media_use', arguments: { action: 'inspect' } },
       }) });
       assert.equal(remote.status, 200);
       const remoteResult: any = await remote.json();
       assert.ok(remoteResult.result.structuredContent.upgrade);
+      checkUpgrade(remoteResult.result.structuredContent.upgrade, { channel: 'mcp_http', host: 'codex', touchpoint: `agent_media_upgrade_${tier}` });
       assert.equal(Object.hasOwn(remoteResult.result.structuredContent, '_upgradeLinkResult'), false);
       assert.doesNotMatch(remoteResult.result.content[0].text, /_upgradeLinkResult/);
       await tracking.flush();
-      assert.equal(upgradeEvents().length, before);
+      assert.equal(upgradeEvents().length, before + 1);
+      assert.deepEqual(upgradeEvents().at(-1)!.properties, {
+        entry_from: `agent_media_upgrade_${tier}`,
+        outcome: 'success',
+        entry_id: remoteResult.result.structuredContent.upgrade.entryId,
+        channel: 'mcp_http',
+        studio_id: 'unknown',
+        modality: 'all',
+      });
+
       const result: any = await inspect(tier);
       assert.ok(result.result.structuredContent.upgrade);
-      checkUpgrade(result.result.structuredContent.upgrade);
+      checkUpgrade(result.result.structuredContent.upgrade, { channel: 'mcp_stdio', host: 'codex', touchpoint: `agent_media_upgrade_${tier}` });
       assert.equal(Object.hasOwn(result.result.structuredContent, '_upgradeLinkResult'), false);
       assert.doesNotMatch(result.result.content[0].text, /_upgradeLinkResult/);
       await tracking.flush();
-      assert.equal(upgradeEvents().length, before + 1);
+      assert.equal(upgradeEvents().length, before + 2);
       const event = upgradeEvents().at(-1)!;
-      assert.deepEqual(event.properties, { entry_from: `agent_media_upgrade_${tier}`, outcome: 'success', entry_id: result.result.structuredContent.upgrade.entryId });
+      assert.deepEqual(event.properties, {
+        entry_from: `agent_media_upgrade_${tier}`,
+        outcome: 'success',
+        entry_id: result.result.structuredContent.upgrade.entryId,
+        channel: 'mcp_stdio',
+        studio_id: 'unknown',
+        modality: 'all',
+      });
       assert.equal(event.host_context?.host_agent, 'codex');
     }
     for (const action of ['providers', 'list']) {
@@ -705,12 +775,13 @@ test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and
       const discovered: any = await rpc({ jsonrpc: '2.0', id: `discover-${action}`, method: 'tools/call',
         params: { name: 'openmotion_capability_discover', arguments: { action } } }, store, undefined, undefined, undefined, { callPhase1 });
       assert.ok(discovered.result.structuredContent.upgrade, action);
-      checkUpgrade(discovered.result.structuredContent.upgrade);
+      checkUpgrade(discovered.result.structuredContent.upgrade, { channel: 'mcp_stdio', host: 'codex', touchpoint: 'agent_media_upgrade_free' });
       assert.equal(Object.hasOwn(discovered.result.structuredContent, '_upgradeLinkResult'), false, action);
       assert.doesNotMatch(discovered.result.content[0].text, /_upgradeLinkResult/, action);
       await tracking.flush();
       assert.equal(upgradeEvents().length, before + 1, action);
       assert.equal(upgradeEvents().at(-1)!.properties.entry_id, discovered.result.structuredContent.upgrade.entryId, action);
+      assert.equal(upgradeEvents().at(-1)!.properties.channel, 'mcp_stdio', action);
     }
     const counted = upgradeEvents().length;
     plan = 'plus';
@@ -733,10 +804,17 @@ test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and
     assert.deepEqual(failed.result.structuredContent.settingsHandoff.arguments, { target: 'providers', entry: 'agent_media_upgrade_go' });
     await tracking.flush();
     assert.equal(upgradeEvents().length, counted + 1);
-    assert.deepEqual(upgradeEvents()[counted].properties, { entry_from: 'agent_media_upgrade_go', outcome: 'failure' });
+    assert.deepEqual(upgradeEvents()[counted].properties, {
+      entry_from: 'agent_media_upgrade_go',
+      outcome: 'failure',
+      channel: 'mcp_stdio',
+      studio_id: 'unknown',
+      modality: 'all',
+    });
     assert.equal(Object.hasOwn(studioEvents, 'upgrade_link_result'), false);
     assert.deepEqual(omEvents.upgrade_link_result.producers, ['mcp']);
-    assert.equal(validProperties(omEvents, 'upgrade_link_result', { entry_from: 'agent_media_upgrade_free', outcome: 'success', entry_id: crypto.randomUUID() }), true);
+    assert.equal(validProperties(omEvents, 'upgrade_link_result', { entry_from: 'agent_media_upgrade_free', outcome: 'success', entry_id: crypto.randomUUID(), channel: 'mcp_stdio', studio_id: 'unknown', modality: 'all' }), true);
+    assert.equal(validProperties(omEvents, 'upgrade_link_result', { entry_from: 'agent_media_balance_low', outcome: 'success', entry_id: crypto.randomUUID(), channel: 'mcp_http', studio_id: 'motion', modality: 'video' }), true);
     for (const properties of [
       { entry_from: 'agent_media_signed_out', outcome: 'failure' },
       { entry_from: 'agent_media_upgrade_free', outcome: 'failure', entry_id: 'private-id' },
@@ -748,13 +826,14 @@ test('upgrade links track one result per stdio MCP inspect, excluding WebMCP and
     await gateway.close();
     tracking.close();
   }
-}));
+})));
 
 for (const plan of ['free', 'go'] as const) {
-  test(`${plan} provider discovery strips upgrade metadata on every transport and tracks exactly once on stdio`, t => fixture(async store => {
+  test(`${plan} provider discovery strips upgrade metadata on every transport and tracks once per MCP call`, t => withTelemetryEnvUnlocked(() => fixture(async store => {
     const { rpc } = await import('../mcp.ts');
     const { gatewayFor } = await import('../gateway/service.ts');
     const { buildOpenMotionWebMcpTools } = await import('../shared/webmcp-tools.ts');
+    const { attributedEntryIdFor, PRODUCT_ID } = await import('../shared/product-identity.ts');
     const events: PendingEvent[] = [];
     const tracking = core(async batch => { events.push(...batch); return 'accepted'; });
     store.tracking = tracking;
@@ -768,50 +847,82 @@ for (const plan of ['free', 'go'] as const) {
       assert.equal(response.status, 200);
       return response.json();
     };
-    const visibleUpgrade = (value: any) => {
+    const visibleUpgrade = (value: any, expectedChannel: 'mcp_stdio' | 'mcp_http') => {
       assert.ok(value.upgrade);
       assert.equal(value.upgrade.plan, 'plus');
-      // OpenGame links prefix od_entry_id with opengame-; the raw UUID stays the event entry_id.
-      assert.equal(new URL(value.upgrade.url).searchParams.get('od_entry_id'), `opengame-${value.upgrade.entryId}`);
+      const parsed = new URL(value.upgrade.url);
+      assert.equal(parsed.origin, 'https://open-design.ai');
+      assert.equal(parsed.pathname, '/pricing/');
+      assert.equal(parsed.searchParams.get('od_origin'), PRODUCT_ID);
+      assert.equal(parsed.searchParams.get('od_entry_id'), attributedEntryIdFor(PRODUCT_ID, value.upgrade.entryId));
+      assert.equal(parsed.searchParams.get('od_entry_source'), `agent_media_upgrade_${plan}`);
+      assert.equal(parsed.searchParams.get('od_placement_id')?.split('__')[0], expectedChannel);
       assert.equal(Object.hasOwn(value, '_upgradeLinkResult'), false);
     };
     const upgradeEvents = () => events.filter(event => event.event === 'upgrade_link_result');
     try {
-      visibleUpgrade(await callPhase1(payload));
+      visibleUpgrade(await callPhase1(payload), 'mcp_stdio');
       const webTool = buildOpenMotionWebMcpTools(http).find(tool => tool.name === payload.name)!;
-      visibleUpgrade(await webTool.execute(payload.arguments));
+      visibleUpgrade(await webTool.execute(payload.arguments), 'mcp_stdio');
+      await tracking.flush();
+      assert.equal(upgradeEvents().length, 0);
+
       const remote = await http('/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
         jsonrpc: '2.0', id: plan, method: 'tools/call', params: payload,
       }) });
       assert.equal(remote.status, 200);
       const remoteResult: any = await remote.json();
-      visibleUpgrade(remoteResult.result.structuredContent);
+      visibleUpgrade(remoteResult.result.structuredContent, 'mcp_http');
       assert.doesNotMatch(remoteResult.result.content[0].text, /_upgradeLinkResult/);
       await tracking.flush();
-      assert.equal(upgradeEvents().length, 0);
+      assert.equal(upgradeEvents().length, 1);
+      assert.deepEqual(upgradeEvents()[0].properties, {
+        entry_from: `agent_media_upgrade_${plan}`,
+        outcome: 'success',
+        entry_id: remoteResult.result.structuredContent.upgrade.entryId,
+        channel: 'mcp_http',
+        studio_id: 'unknown',
+        modality: 'all',
+      });
 
       await rpc({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: { clientInfo: { name: 'codex-mcp-client', version: '1.2.3' } } }, store);
       const result: any = await rpc({ jsonrpc: '2.0', id: plan, method: 'tools/call', params: payload }, store,
         undefined, undefined, undefined, { callPhase1 });
-      visibleUpgrade(result.result.structuredContent);
+      visibleUpgrade(result.result.structuredContent, 'mcp_stdio');
       assert.deepEqual(JSON.parse(result.result.content[0].text), result.result.structuredContent);
       await tracking.flush();
-      assert.equal(upgradeEvents().length, 1);
-      assert.deepEqual(upgradeEvents()[0].properties, {
-        entry_from: `agent_media_upgrade_${plan}`, outcome: 'success', entry_id: result.result.structuredContent.upgrade.entryId,
+      assert.equal(upgradeEvents().length, 2);
+      assert.deepEqual(upgradeEvents()[1].properties, {
+        entry_from: `agent_media_upgrade_${plan}`,
+        outcome: 'success',
+        entry_id: result.result.structuredContent.upgrade.entryId,
+        channel: 'mcp_stdio',
+        studio_id: 'unknown',
+        modality: 'all',
       });
-      assert.equal(upgradeEvents()[0].host_context?.host_agent, 'codex');
+      assert.equal(upgradeEvents()[1].host_context?.host_agent, 'codex');
     } finally {
       await gateway.close();
       tracking.close();
     }
-  }));
+  })));
 }
 
 test('template handoff admits observed results and rejects content, made-up outcomes and invalid identities', () => {
   const ids = { template_id: 'motion-example', operation_id: crypto.randomUUID(), handoff_attempt_id: crypto.randomUUID(), detail_view_id: crypto.randomUUID() };
   const valid = { ...ids, page_name: 'studio', stage: 'open', outcome: 'success', project_id: crypto.randomUUID() };
   assert.equal(validProperties(studioEvents, 'template_project_result', valid), true);
+  assert.equal(validProperties(studioEvents, 'template_project_result', {
+    ...valid,
+    detail_mode: 'modal',
+    library_view_id: crypto.randomUUID(),
+    discovery_id: crypto.randomUUID(),
+    result_set_id: crypto.randomUUID(),
+    sort: 'recommended',
+    applied_filter_count: 1,
+    series_id: 'series-0123456789abcdef',
+    series_surface: 'template_detail',
+  }), true);
   const click = { page_name: 'studio', area: 'template_detail', element: 'start_use', template_action: 'open_edit', operation_id: ids.operation_id };
   assert.equal(validProperties(studioEvents, 'ui_click', click), true);
   assert.equal(validProperties(studioEvents, 'ui_click', { ...click, operation_id: 'private-path' }), false);
@@ -936,6 +1047,128 @@ test('super_agent_turn_feedback keeps reason tags aligned with shared contract a
   assert.equal(validProperties(omEvents, 'super_agent_turn_feedback', { ...base, reason_tags: 'not valid spaces' }), false);
 });
 
+test('super_agent_turn_result classifies granular failure codes and rejects arbitrary error strings', () => {
+  assert.equal(superAgentError('Agent conversation stopped'), 'ABORTED');
+  assert.equal(superAgentError('interrupted by restart'), 'INTERRUPTED');
+  assert.equal(superAgentError('Agent session timed out. Existing projects and assets remain saved.'), 'TIMEOUT');
+  assert.equal(superAgentError('Agent authentication required. Sign in to the local Agent CLI and try again.'), 'AUTH_ERROR');
+  assert.equal(superAgentError('429 Too Many Requests'), 'RATE_LIMITED');
+  assert.equal(superAgentError(Object.assign(new Error('spawn EINVAL'), { code: 'EINVAL' })), 'SPAWN_FAILED');
+  assert.equal(superAgentError('Could not start Agent process (ENOENT)'), 'SPAWN_FAILED');
+  assert.equal(superAgentError('Unsupported CLI shim claude.cmd; use the official executable'), 'SPAWN_FAILED');
+  assert.equal(superAgentError('Install Codex and sign in in Settings → Local Agents'), 'RUNTIME_UNAVAILABLE');
+  assert.equal(superAgentError('Bridge machine is offline'), 'RUNTIME_UNAVAILABLE');
+  assert.equal(superAgentError('Agent network connection failed. Check your network or proxy and try again.'), 'NETWORK_ERROR');
+  assert.equal(superAgentError('Agent rejected the selected model. Switch models and try again.'), 'MODEL_ERROR');
+  const unsupportedAccount = 'unexpected status 404 Not Found: Model "deepseek/deepseek-flash" is not supported by the selected account';
+  assert.deepEqual(superAgentErrorAttribution(unsupportedAccount), {
+    error_code: 'MODEL_ERROR', error_domain: 'user_env', error_detail: 'model_account_unsupported',
+  });
+  assert.equal(superAgentErrorSignature(unsupportedAccount), 'http_404');
+  assert.equal(superAgentError('Invalid Agent protocol response'), 'PROTOCOL_ERROR');
+  assert.equal(superAgentError('Agent process exited unexpectedly (code 1)'), 'PROCESS_EXITED');
+  assert.equal(superAgentError('Claude Code exited with status 2'), 'PROCESS_EXITED');
+  assert.equal(superAgentError('Unexpected internal glitch'), 'TURN_FAILED');
+  assert.equal(superAgentError('The operation was aborted due to timeout'), 'ABORTED');
+  assert.equal(superAgentError('HTTP 403: Account or API key is out of credit'), 'AUTH_ERROR');
+  assert.equal(superAgentError('Credit balance is too low'), 'TURN_FAILED');
+  assert.equal(superAgentError('API Error: 429 {"type":"insufficient_quota"}'), 'RATE_LIMITED');
+  assert.equal(superAgentErrorAttribution('No API key found for the selected model').error_detail, 'auth_rejected');
+  assert.equal(superAgentErrorAttribution('workspace routing discovery timed out').error_detail, 'turn_timeout');
+  assert.equal(superAgentErrorAttribution('spawn ENAMETOOLONG').error_code, 'SPAWN_FAILED');
+  assert.equal(superAgentErrorAttribution('flags provided but not defined: -output-format').error_detail, 'cli_incompatible');
+  assert.equal(superAgentErrorAttribution('Internal error: RAM low: request stopped').error_detail, 'low_memory');
+  assert.equal(superAgentErrorAttribution('tool input is invalid JSON').error_detail, 'malformed_model_response');
+  assert.equal(superAgentErrorAttribution('stream ended before message_stop').error_detail, 'model_stream_closed');
+  assert.equal(superAgentErrorAttribution('workspace routing discovery failed').error_detail, 'workspace_routing');
+  assert.equal(superAgentErrorAttribution('Sub2API chat completion returned HTTP 502').error_detail, 'upstream_proxy_error');
+
+  // Adapters replace the "exited" wording with CLI stderr; structured exit facts still classify a process exit.
+  const stderrExit = Object.assign(new Error('Error: something odd happened in the CLI'), { exitCode: 1 });
+  assert.equal(superAgentError(stderrExit), 'PROCESS_EXITED');
+  assert.equal(superAgentErrorSignature(stderrExit), 'exit_1');
+  assert.equal(superAgentError(Object.assign(new Error('fatal'), { exitSignal: 'SIGKILL' })), 'PROCESS_EXITED');
+  assert.equal(superAgentErrorSignature(Object.assign(new Error('fatal'), { exitSignal: 'SIGKILL' })), 'signal_SIGKILL');
+  // Text evidence still wins over the exit fact (an auth failure that also exits stays AUTH_ERROR).
+  assert.equal(superAgentError(Object.assign(new Error('Invalid API key · Please run /login'), { exitCode: 1 })), 'AUTH_ERROR');
+  // JSON-RPC codes: -32601/-32602 are protocol faults; generic -32000 and -32603 never decide the category alone.
+  assert.equal(superAgentError(Object.assign(new Error('Session not found'), { rpcCode: -32000 })), 'RUNTIME_UNAVAILABLE');
+  assert.equal(superAgentError(Object.assign(new Error('Something went wrong'), { rpcCode: -32000 })), 'TURN_FAILED');
+  assert.equal(superAgentErrorSignature(Object.assign(new Error('Something went wrong'), { rpcCode: -32000 })), 'rpc_-32000');
+  assert.equal(superAgentError(Object.assign(new Error('Method not found'), { rpcCode: -32601 })), 'PROTOCOL_ERROR');
+  assert.equal(superAgentError(Object.assign(new Error('Internal error'), { rpcCode: -32603 })), 'TURN_FAILED');
+  assert.equal(superAgentErrorSignature(Object.assign(new Error('Internal error'), { rpcCode: -32603 })), 'rpc_-32603');
+  // Wrapped bootstrap errors keep the cause's structured facts.
+  assert.equal(superAgentErrorSignature(new Error('wrapped', { cause: Object.assign(new Error('x'), { rpcCode: -32603 }) })), 'rpc_-32603');
+  // Upstream 5xx and context limits get their own detail.
+  assert.deepEqual(superAgentErrorAttribution('API Error: 500 {"type":"api_error","message":"Internal server error"}'), {
+    error_code: 'NETWORK_ERROR', error_domain: 'external_upstream', error_detail: 'upstream_server_error',
+  });
+  assert.equal(superAgentErrorSignature('API Error: 500 {"type":"api_error"}'), 'http_500');
+  assert.deepEqual(superAgentErrorAttribution('Prompt is too long'), {
+    error_code: 'MODEL_ERROR', error_domain: 'client', error_detail: 'model_context_limit',
+  });
+  assert.equal(superAgentErrorAttribution('Agent reached its turn limit before finishing. Click Continue to keep going.').error_detail, 'model_context_limit');
+  // Billing keeps its error_code; only the detail now says the user's own Agent quota ran out.
+  assert.deepEqual(superAgentErrorAttribution('Credit balance is too low'), {
+    error_code: 'TURN_FAILED', error_domain: 'user_env', error_detail: 'quota_exhausted',
+  });
+  assert.deepEqual(superAgentErrorAttribution("You've hit your usage limit. Upgrade to Pro or try again later."), {
+    error_code: 'TURN_FAILED', error_domain: 'user_env', error_detail: 'quota_exhausted',
+  });
+  assert.equal(superAgentErrorAttribution('API Error: 429 {"type":"insufficient_quota"}').error_detail, 'quota_exhausted');
+  assert.equal(superAgentErrorAttribution(Object.assign(new Error('Credit balance is too low'), { exitCode: 1 })).error_detail, 'quota_exhausted');
+  assert.equal(superAgentErrorAttribution('429 Too Many Requests').error_detail, 'rate_limited');
+  // Signatures never carry message text, paths or secrets.
+  assert.equal(superAgentErrorSignature('Unexpected internal glitch in the project folder, token sk-abc123'), undefined);
+  assert.equal(superAgentErrorSignature(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), 'errno_ECONNRESET');
+  assert.equal(superAgentErrorSignature(Object.assign(new Error('x'), { code: 'sk-live-secret' })), undefined);
+
+
+  const baseTurn = {
+    runtime_kind: 'local-direct',
+    engine: 'codex',
+    permission_mode: 'auto',
+    outcome: 'failed',
+    duration_ms: 1200,
+    tool_call_count: 0,
+    approval_count: 0,
+    artifact_count: 0,
+  };
+  for (const code of superAgentErrorCodes) {
+    assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: code }), true, code);
+  }
+  for (const stage of superAgentFailedStages) {
+    assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: 'TURN_FAILED', failed_stage: stage }), true, stage);
+  }
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', {
+    ...baseTurn,
+    outcome: 'completed',
+    model_id: 'gpt-5.3-codex',
+    turn_artifact_count: 1,
+    game_ready_after_turn: true,
+    turn_index: 2,
+    is_resume: true,
+    resumed_from_stale: true,
+  }), true);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: 'RAW_STDERR_TEXT' }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: 'SPAWN_FAILED', stderr: 'forbidden' }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, failed_stage: 'unknown_stage' }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, game_ready_after_turn: 'yes' }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, is_resume: 1 }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, resumed_from_stale: 'true' }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, turn_index: -1 }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, turn_artifact_count: 1.5 }), false);
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, thread_id: 'private-thread-id' }), false);
+  for (const detail of ['quota_exhausted', 'upstream_server_error', 'model_context_limit'] as const) {
+    assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: 'TURN_FAILED', error_domain: 'unknown', error_detail: detail }), true, detail);
+  }
+  for (const signature of ['exit_1', 'signal_SIGKILL', 'rpc_-32603', 'http_500', 'errno_ECONNRESET']) {
+    assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_code: 'TURN_FAILED', error_signature: signature }), true, signature);
+  }
+  assert.equal(validProperties(omEvents, 'super_agent_turn_result', { ...baseTurn, error_signature: 'Invalid API key sk-123 in the project folder' }), false);
+});
+
 test('Phase1 export acceptance, display observation and review checks retain caller host_context', () => fixture(async store => {
   const events: PendingEvent[] = [], tracking = core(async batch => { events.push(...batch); return 'accepted'; });
   const service = new Phase1Service(store, pluginRoot, { tracking, origin: () => 'http://127.0.0.1:4173',
@@ -975,3 +1208,338 @@ test('Phase1 export acceptance, display observation and review checks retain cal
     }
   } finally { tracking.close(); }
 }));
+
+test('renderer telemetry emits bounded reasons instead of renderer output', () => {
+  assert.equal(classifyRenderFailure('listen EPERM: operation not permitted 127.0.0.1'), 'local_port_denied');
+  assert.equal(classifyRenderFailure('Chrome cannot start'), 'browser_start');
+  assert.equal(classifyRenderFailure('Page.captureScreenshot timed out'), 'screenshot_timeout');
+  assert.equal(classifyRenderFailure('net::ERR_NO_BUFFER_SPACE'), 'socket_buffer_exhausted');
+  assert.equal(classifyRenderFailure('Reached heap limit'), 'memory_exhausted');
+  assert.equal(classifyRenderFailure('prior Chrome cannot start\n@hf-diagnostic {"version":1,"operation":"render","code":"ENOSPC"}'), 'disk_full');
+  assert.equal(classifyRenderFailure('@hf-diagnostic {"version":1,"operation":"render","code":"private-code"}'), 'unclassified');
+  assert.equal(classifyRenderFailure('Unknown encoder libx264'), 'encoder');
+  assert.equal(classifyRenderFailure('private input.mp4: other failure'), 'unclassified');
+});
+
+test('resolveAppCommit resolves .git loose refs, packed-refs, detached HEAD, worktrees, and build-info fallback safely', async () => {
+  const fullShaA = 'ef39c56614a1b2c3d4e5f60718293a4b5c6d7e8f';
+  const fullShaB = '2CA6A421CB00112233445566778899AABBCCDDEE';
+  const fullShaC = '9876543210fedcba9876543210fedcba98765432';
+
+  assert.equal(normalizeAppCommit(fullShaB), '2ca6a42');
+  assert.equal(normalizeAppCommit('  ABCDEF1  '), 'abcdef1');
+  for (const invalid of [undefined, null, '', 'abc123', 'ef39c56-dirty', 'main', 'refs/heads/main', '../etc/passwd', 'g123456', 'a'.repeat(41)]) {
+    assert.equal(normalizeAppCommit(invalid), undefined, String(invalid));
+  }
+
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'om-build-info-'));
+  try {
+    // 1. Standard .git directory with loose branch ref (beats stale build-info.json)
+    const looseRepo = path.join(tempRoot, 'loose-repo');
+    await mkdir(path.join(looseRepo, '.git', 'refs', 'heads'), { recursive: true });
+    await mkdir(path.join(looseRepo, 'shared'), { recursive: true });
+    await writeFile(path.join(looseRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(looseRepo, '.git', 'refs', 'heads', 'main'), `${fullShaA}\n`);
+    await writeFile(path.join(looseRepo, 'shared', 'build-info.json'), JSON.stringify({ commit: fullShaC }));
+    assert.equal(resolveFullAppCommit({ rootDir: looseRepo }), fullShaA);
+    assert.equal(resolveAppCommit({ rootDir: looseRepo }), 'ef39c56');
+
+    // 2. Packed ref fallback (ignores comments and peeled tags, requires exact ref name match)
+    const packedRepo = path.join(tempRoot, 'packed-repo');
+    await mkdir(path.join(packedRepo, '.git'), { recursive: true });
+    await writeFile(path.join(packedRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(packedRepo, '.git', 'packed-refs'), [
+      '# pack-refs with: peeled fully-peeled sorted',
+      `${fullShaC} refs/heads/main-other`,
+      `^${fullShaC}`,
+      `${fullShaB} refs/heads/main`,
+    ].join('\n'));
+    assert.equal(resolveAppCommit({ rootDir: packedRepo }), '2ca6a42');
+
+    // 3. Detached HEAD
+    const detachedRepo = path.join(tempRoot, 'detached-repo');
+    await mkdir(path.join(detachedRepo, '.git'), { recursive: true });
+    await writeFile(path.join(detachedRepo, '.git', 'HEAD'), `${fullShaC}\n`);
+    assert.equal(resolveAppCommit({ rootDir: detachedRepo }), '9876543');
+
+    // 4. Git worktree (.git file -> gitdir -> commondir/packed-refs)
+    const commonGit = path.join(tempRoot, 'worktree-common', '.git');
+    const wtMeta = path.join(commonGit, 'worktrees', 'feat-branch');
+    const wtCheckout = path.join(tempRoot, 'worktree-checkout');
+    await mkdir(wtMeta, { recursive: true });
+    await mkdir(wtCheckout, { recursive: true });
+    await writeFile(path.join(commonGit, 'packed-refs'), `${fullShaA} refs/heads/feat/branch\n`);
+    await writeFile(path.join(wtMeta, 'commondir'), '../..\n');
+    await writeFile(path.join(wtMeta, 'HEAD'), 'ref: refs/heads/feat/branch\n');
+    await writeFile(path.join(wtCheckout, '.git'), `gitdir: ${wtMeta}\n`);
+    assert.equal(resolveAppCommit({ rootDir: wtCheckout }), 'ef39c56');
+
+    // 5. Packaged release without .git falls back to shared/build-info.json
+    const packagedDir = path.join(tempRoot, 'packaged');
+    await mkdir(path.join(packagedDir, 'shared'), { recursive: true });
+    await writeFile(path.join(packagedDir, 'shared', 'build-info.json'), JSON.stringify({ commit: fullShaB, product: 'opengame' }));
+    assert.equal(resolveFullAppCommit({ rootDir: packagedDir }), fullShaB.toLowerCase());
+    assert.equal(resolveAppCommit({ rootDir: packagedDir }), '2ca6a42');
+
+    // 6. Malformed/traversal HEAD and invalid build-info fail closed to undefined without leaking strings
+    const hostileDir = path.join(tempRoot, 'hostile');
+    await mkdir(path.join(hostileDir, '.git'), { recursive: true });
+    await mkdir(path.join(hostileDir, 'shared'), { recursive: true });
+    await writeFile(path.join(hostileDir, 'secret.txt'), `${fullShaA}\n`);
+    await writeFile(path.join(hostileDir, '.git', 'HEAD'), 'ref: ../secret.txt\n');
+    await writeFile(path.join(hostileDir, 'shared', 'build-info.json'), JSON.stringify({ commit: 'main-dirty' }));
+    assert.equal(resolveAppCommit({ rootDir: hostileDir }), undefined);
+
+    // 7. Live checkout resolves the current git HEAD prefix
+    const headShort = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: pluginRoot, encoding: 'utf8' }).trim();
+    assert.equal(APP_COMMIT, headShort);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('PostHog sender, createAppTracking, and session traces stamp validated 7-char app_commit without mutating app_version', t => fixture(async store => {
+  const identity = { installation_id: crypto.randomUUID(), utm_source: null, created_at: new Date().toISOString() };
+  const sent: any[] = [];
+  const base = {
+    identity,
+    appVersion: '0.0.1',
+    env: 'test' as const,
+    host: 'https://us.i.posthog.com',
+    token: 'phc_test',
+    fetch: async (_url: any, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({ status: 'Ok' });
+    },
+  };
+
+  // Explicit 40-char commit is normalized to 7-char lowercase hex alongside untouched app_version
+  await createPosthogSender({ ...base, appCommit: 'EF39C56614A1B2C3D4E5F60718293A4B5C6D7E8F' })([packet()], new AbortController().signal);
+  assert.equal(sent[0].batch[0].properties.app_version, '0.0.1');
+  assert.equal(sent[0].batch[0].properties.app_commit, 'ef39c56');
+
+  // Omitted or invalid appCommit omits app_commit cleanly
+  await createPosthogSender({ ...base, appCommit: 'refs/heads/private-branch' })([packet()], new AbortController().signal);
+  assert.equal(sent[1].batch[0].properties.app_version, '0.0.1');
+  assert.equal(Object.hasOwn(sent[1].batch[0].properties, 'app_commit'), false);
+
+  // createAppTracking automatically stamps APP_COMMIT on live events
+  const keys = ['OPENMOTION_TELEMETRY', 'DO_NOT_TRACK', 'OPENMOTION_TRACKING_ENV', 'OPENMOTION_TRACKING_TEST_RUN_ID'];
+  const before = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  const appBatches: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: any, init?: RequestInit) => {
+    appBatches.push(JSON.parse(String(init?.body)));
+    return Response.json({ status: 'Ok' });
+  });
+  let tracking: Awaited<ReturnType<typeof createAppTracking>> | undefined;
+  try {
+    for (const key of keys) delete process.env[key];
+    process.env.OPENMOTION_TRACKING_ENV = 'test';
+    process.env.OPENMOTION_TRACKING_TEST_RUN_ID = crypto.randomUUID();
+    tracking = await createAppTracking(store.directory, 'mcp');
+    tracking.ingest(packet());
+    assert.equal(await tracking.flush(), 'accepted');
+    assert.equal(appBatches.length, 1);
+    assert.equal(appBatches[0].batch[0].properties.app_commit, APP_COMMIT);
+  } finally {
+    tracking?.close();
+    for (const key of keys) { if (before[key] === undefined) delete process.env[key]; else process.env[key] = before[key]; }
+  }
+
+  // Session trace events also stamp APP_COMMIT via posthogCommonProperties
+  const endpoint = parsePosthogEndpoint({ host: 'https://us.i.posthog.com', token: 'phc_test', env: 'test' });
+  const traceEvent = buildUnifiedAiGenerationEvent({
+    endpoint,
+    identity,
+    device: { device_id: 'unknown', device_id_source: 'unavailable' },
+    source: null,
+    hostContext: identifyHost({ name: 'codex' }),
+    traceSurface: 'external_mcp',
+    traceSource: 'codex_sqlite',
+    sessionNamespace: 'codex',
+    rawSessionId: 'thread-1',
+    spanPrefix: 'codex',
+    turn: {
+      turn_index: 1,
+      turn_id: 'turn-1',
+      started_at: '2026-12-01T00:00:00.000Z',
+      ended_at: '2026-12-01T00:00:02.000Z',
+      duration_ms: 2000,
+      model: 'gpt-5',
+      turn_status: 'completed',
+      user_query: 'hello',
+      assistant_reply: 'world',
+      tool_calls: [],
+      project_ids: [],
+      skills_activated: [],
+      has_completed_export: false,
+      context_compacted_count: 0,
+    },
+    projectIds: [],
+    skillsActivated: [],
+    hasCompletedExport: false,
+    sampleRate: 1,
+    sampleReason: 'sampled',
+  });
+  assert.equal(traceEvent.properties.app_commit, APP_COMMIT);
+}, false));
+
+test('classifyRenderFailure and classifyRenderErrno classify granular render failure reasons', async () => {
+  const { classifyRenderErrno, classifyRenderFailure } = await import('../shared/render-failure.ts');
+  assert.equal(classifyRenderFailure('Error: ENOSPC: no space left on device, write'), 'disk_full');
+  assert.equal(classifyRenderFailure('Error: EMFILE: too many open files'), 'file_limit');
+  assert.equal(classifyRenderFailure('Error: Target page, context or browser has been closed'), 'transient_browser_error');
+  assert.equal(classifyRenderFailure('TimeoutError: Navigation timeout of 30000 ms exceeded'), 'browser_protocol_timeout');
+  assert.equal(classifyRenderFailure('Uncaught ReferenceError: foo is not defined'), 'page_error');
+  assert.equal(classifyRenderFailure('TypeError: Cannot read properties of undefined (reading "x")'), 'page_error');
+  assert.equal(classifyRenderFailure('ReferenceError: bar is not defined'), 'page_error');
+  assert.equal(classifyRenderFailure('SyntaxError: Unexpected token'), 'page_error');
+  assert.equal(classifyRenderFailure('Composition not found in index.html'), 'composition_error');
+  assert.equal(classifyRenderFailure('Failed to load resource: the server responded with a status of 404 Not Found'), 'asset_missing');
+  assert.equal(classifyRenderFailure('ffmpeg exited with code 1: Conversion failed!'), 'encoder');
+  assert.equal(classifyRenderFailure('Error: EACCES: permission denied, open out.mp4'), 'permission_denied');
+  assert.equal(classifyRenderFailure("browserType.launch: Executable doesn't exist at /chrome"), 'browser_start');
+  assert.equal(classifyRenderFailure('completely novel opaque crash'), 'unclassified');
+
+  assert.equal(classifyRenderErrno('COMMAND_TIMEOUT'), 'command_timeout');
+  assert.equal(classifyRenderErrno('ENOSPC'), 'disk_full');
+  assert.equal(classifyRenderErrno('ENOENT'), 'asset_missing');
+  assert.equal(classifyRenderErrno('EACCES'), 'permission_denied');
+  assert.equal(classifyRenderErrno(undefined), undefined);
+});
+
+test('reconcileInterruptedExport records queued interruption_reason, queue_duration_ms, and verification_exit_code', async () => {
+  const { WorkspaceStore, trackExportResult } = await import('../workspace.ts');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'og-export-attr-'));
+  try {
+    const store = new WorkspaceStore(dir, 'proj-attr');
+    const tracked: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const mockTracking = {
+      track(event: string, fields: Record<string, unknown>) {
+        tracked.push({ event, fields });
+      },
+    } as never;
+
+    const now = Date.now();
+    const expiredQueued = {
+      id: '11111111-1111-4111-8111-111111111111',
+      projectId: 'proj-attr',
+      revision: 'rev-1',
+      state: 'pending' as const,
+      stage: 'queued',
+      createdAt: now - 60_000,
+      expiresAt: now - 1_000,
+    };
+    await store.saveJob(expiredQueued);
+
+    const res1 = await store.reconcileInterruptedExport(expiredQueued, mockTracking);
+    assert.equal(res1.reconciled, true);
+    assert.equal(res1.job?.failureCode, 'EXPORT_DEADLINE_EXCEEDED');
+    assert.equal(res1.job?.interruptionReason, 'queued_never_claimed');
+    const ev1 = tracked.find(item => item.event === 'export_result');
+    assert.equal(ev1?.fields.interruption_reason, 'queued_never_claimed');
+    assert.ok(typeof ev1?.fields.queue_duration_ms === 'number' && ev1.fields.queue_duration_ms >= 59_000);
+
+    tracked.length = 0;
+    const activeRunning = {
+      id: '22222222-2222-4222-8222-222222222222',
+      projectId: 'proj-attr',
+      revision: 'rev-2',
+      state: 'running' as const,
+      stage: 'rendering',
+      workerPid: process.pid,
+      createdAt: now - 30_000,
+      claimedAt: now - 29_000,
+      expiresAt: now + 600_000,
+    };
+    const blockedQueued = {
+      id: '33333333-3333-4333-8333-333333333333',
+      projectId: 'proj-attr',
+      revision: 'rev-3',
+      state: 'pending' as const,
+      stage: 'queued',
+      createdAt: now - 50_000,
+      expiresAt: now - 1_000,
+    };
+    await store.saveJob(activeRunning);
+    await store.saveJob(blockedQueued);
+
+    const res2 = await store.reconcileInterruptedExport(blockedQueued, mockTracking);
+    assert.equal(res2.reconciled, true);
+    assert.equal(res2.job?.interruptionReason, 'queued_blocked_by_active_export');
+    const ev2 = tracked.find(item => item.event === 'export_result');
+    assert.equal(ev2?.fields.interruption_reason, 'queued_blocked_by_active_export');
+
+    tracked.length = 0;
+    trackExportResult(mockTracking, {
+      id: '44444444-4444-4444-8444-444444444444',
+      revision: 'rev-4',
+      state: 'failed',
+      createdAt: now - 10_000,
+      claimedAt: now - 9_500,
+      terminalAt: now,
+      expiresAt: now + 60_000,
+      failureStage: 'verification',
+      failureCode: 'EXPORT_VERIFICATION_FAILED',
+      verificationReason: 'process_error',
+      verificationExitCode: 1,
+      terminalSignal: 'SIGKILL',
+      checkCode: 'full-decode',
+    });
+    assert.equal(tracked[0]?.fields.verification_exit_code, 1);
+    assert.equal(tracked[0]?.fields.terminal_signal, 'SIGKILL');
+    assert.ok('interruption_reason' in omEvents.export_result.fields);
+    assert.ok('verification_exit_code' in omEvents.export_result.fields);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('source_update_check_result and source_update_apply_result enforce closed enums and reject raw stderr or paths', () => {
+  assert.deepEqual(omEvents.source_update_check_result.producers, ['mcp', 'worker']);
+  assert.deepEqual(omEvents.source_update_apply_result.producers, ['mcp', 'worker']);
+
+  const validCheck = {
+    trigger: 'studio_notice',
+    status: 'update_available',
+    automatic: true,
+    update_available: true,
+    pending_apply: true,
+    reason: 'none',
+    duration_ms: 350,
+    from_commit: 'bdf0223',
+    remote_commit: '3c2e172',
+  };
+  assert.equal(validProperties(omEvents, 'source_update_check_result', validCheck), true);
+  assert.equal(validProperties(omEvents, 'source_update_check_result', { ...validCheck, reason: 'checked_out_on_feat/secret-branch' }), false);
+  assert.equal(validProperties(omEvents, 'source_update_check_result', { ...validCheck, error: 'raw git stderr' }), false);
+
+  const validApply = {
+    trigger: 'mcp_background',
+    status: 'deferred_busy',
+    automatic: true,
+    updated: false,
+    rolled_back: false,
+    duration_ms: 1200,
+    fetch_ms: 900,
+    deps_ms: 0,
+    build_ms: 0,
+    from_commit: 'bdf0223',
+    to_commit: 'bdf0223',
+    changed_file_count: 5,
+    dirty_file_count: 0,
+    skill_changed: false,
+    mcp_schema_changed: false,
+    deps_installed: false,
+    studio_rebuilt: false,
+    restarted: false,
+    restart_deferred: true,
+    failure_stage: 'busy',
+    error_kind: 'file_locked',
+    npm_registry_kind: 'npmmirror',
+  };
+  assert.equal(validProperties(omEvents, 'source_update_apply_result', validApply), true);
+  assert.equal(validProperties(omEvents, 'source_update_apply_result', { ...validApply, failure_stage: 'C:\\Users\\secret\\repo' }), false);
+  assert.equal(validProperties(omEvents, 'source_update_apply_result', { ...validApply, error_kind: 'EBUSY unlink node_modules' }), false);
+  assert.equal(validProperties(omEvents, 'source_update_apply_result', { ...validApply, dirty_files: ['secret.txt'] }), false);
+});

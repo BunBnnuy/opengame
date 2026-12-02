@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,8 +11,19 @@ import { promisify } from 'node:util';
 import {
   applySourceUpdate,
   backupBuildOutputs,
+  BUSY_RETRY_BACKOFF_MS,
+  classifySourceUpdateErrorKind,
+  DEFAULT_GIT_RESET_TIMEOUT_MS,
+  DEFAULT_IDLE_COOLDOWN_MS,
+  DEFAULT_LOCAL_GIT_TIMEOUT_MS,
   defaultShutdownIdleBackend,
+  isSourceUpdateApplying,
+  isTimeoutOrNetworkError,
+  isWorkspaceBusy,
+  readPendingBackgroundUpdateNotice,
+  resolvePendingApplyState,
   restoreBuildOutputs,
+  scheduleBackgroundSourceUpdate,
   shutdownPreviewService,
   checkSourceUpdate,
   classifyChangedFiles,
@@ -23,10 +35,20 @@ import {
   readUpdateState,
   shouldAutoUpdateForToolCall,
   syncInstalledHostSkills,
+  UPDATE_BG_LOCK_FILENAME,
+  UPDATE_LOCK_FILENAME,
+  SERVER_RUNTIME_FILENAME,
+  waitForWorkspaceIdle,
+  withStudioBuildNodeOptions,
   type ExecRunner,
 } from '../shared/source-update.ts';
+import { waitForProcessLockRelease } from '../shared/process-lock.ts';
+import { editorBuild, ensureEditor } from '../editor-runtime.ts';
+import { openPreview, VERSION } from '../preview.ts';
+import { createTracker, type PendingEvent } from '../tracking/core.ts';
+import { omEvents } from '../tracking/events.ts';
 import { rpc } from '../mcp.ts';
-import { handler } from '../server.ts';
+import { handler, startServer } from '../server.ts';
 import { WorkspaceStore } from '../workspace.ts';
 
 const execFileAsync = promisify(execFile);
@@ -465,6 +487,54 @@ test('incremental rebuild runs build:studio on Studio changes and npm ci + build
   assert.deepEqual(tracker.npmCalls[2], ['run', 'build:studio']);
 });
 
+test('source updates can run nested npm and Node commands without them on the caller PATH', async t => {
+  const windows = process.platform === 'win32';
+  const nodeDirectory = path.dirname(process.execPath);
+  if (!existsSync(path.join(nodeDirectory, windows ? 'npm.cmd' : 'npm'))) {
+    t.skip('Requires a Node distribution with npm beside the Node executable');
+    return;
+  }
+
+  const { root, checkout, dataDir, fakeHome, commitUpstream } = await createGitFixtures(t);
+  const target = await commitUpstream({
+    'package.json': JSON.stringify({
+      name: 'openmotion',
+      version: '0.0.1',
+      scripts: {
+        'build:studio': 'npm run build:nested',
+        'build:nested': 'node scripts/build-nested.cjs',
+      },
+    }),
+    'scripts/build-nested.cjs': [
+      "const fs = require('node:fs');",
+      "fs.mkdirSync('studio/build', { recursive: true });",
+      "fs.writeFileSync('studio/build/index.html', 'nested build');",
+    ].join('\n'),
+  }, 'Run nested npm during Studio build');
+  const env: NodeJS.ProcessEnv = { ...process.env, OPENMOTION_AUTO_UPDATE: '1', npm_config_cache: path.join(root, 'npm-cache') };
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+  env[windows ? 'Path' : 'PATH'] = root;
+  delete env.npm_execpath;
+  if (!windows) await symlink('/bin/sh', path.join(root, 'sh'));
+
+  const result = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    homeDirectory: fakeHome,
+    env,
+    exec: (file, args, options) => execFileAsync(file, [...args], {
+      ...options,
+      env: file === 'git' ? process.env : options?.env,
+    }),
+    restartBackend: false,
+  });
+
+  assert.equal(result.status, 'updated', result.error);
+  assert.equal(result.currentCommit, target);
+  assert.equal(result.studioRebuilt, true);
+  assert.equal(await readFile(path.join(checkout, 'studio/build/index.html'), 'utf8'), 'nested build');
+});
+
 test('build failure rolls back checkout, restores dependencies for previous lockfile, and restores studio/build outputs', async t => {
   const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
   const beforeCommit = await runGit(checkout, ['rev-parse', 'HEAD']);
@@ -867,6 +937,30 @@ test('HTTP /motion-api/update/status and /motion-api/update/apply reject cross-s
   const applyJson = await okPost.json();
   assert.equal(applyJson.status, 'unsupported');
   assert.equal(applyJson.restartRequired, false);
+
+  // Automatic status check honors OPENMOTION_AUTO_UPDATE=0 while explicit apply stays opt-in
+  const prevAutoUpdate = process.env.OPENMOTION_AUTO_UPDATE;
+  process.env.OPENMOTION_AUTO_UPDATE = '0';
+  try {
+    const autoGet = await fetch(`${origin}/motion-api/update/status?automatic=1`);
+    assert.equal(autoGet.status, 200);
+    const autoJson = await autoGet.json();
+    assert.equal(autoJson.status, 'disabled');
+    assert.equal(autoJson.reason, 'disabled_by_env');
+    assert.equal(autoJson.updateAvailable, false);
+
+    const optInPost = await fetch(`${origin}/motion-api/update/apply`, {
+      method: 'POST',
+      headers: { Origin: origin },
+    });
+    assert.equal(optInPost.status, 200);
+    const optInJson = await optInPost.json();
+    assert.equal(optInJson.status, 'unsupported');
+    assert.equal(optInJson.reason, 'not_git_checkout');
+  } finally {
+    if (prevAutoUpdate === undefined) delete process.env.OPENMOTION_AUTO_UPDATE;
+    else process.env.OPENMOTION_AUTO_UPDATE = prevAutoUpdate;
+  }
 });
 
 test('rollback restores studio/build and leaves no untracked .rollback-* leftovers even when rollback npm ci fails', async t => {
@@ -1323,4 +1417,1054 @@ test('syncInstalledHostSkills refreshes consolidated openmotion-video copies in 
   assert.ok(synced.some(entry => entry.endsWith('openmotion-video')), synced.join(', '));
   assert.match(await readFile(path.join(installedDir, 'SKILL.md'), 'utf8'), /updated body/);
   assert.match(await readFile(path.join(installedDir, 'workflows/director.md'), 'utf8'), /# director/);
+});
+
+test('source update classifies Kernel v2 schemas, triggers on opendesign creation calls, and syncs opendesign Skill without clobbering npm-managed entries', async t => {
+  assert.equal(classifyChangedFiles(['shared/opendesign-kernel-tools.ts']).mcpSchemaChanged, true);
+  assert.equal(classifyChangedFiles(['kernel-dispatcher.ts']).mcpSchemaChanged, true);
+  assert.equal(shouldAutoUpdateForToolCall('opendesign_project_write', { action: 'create', studio: 'game' }), true);
+  assert.equal(shouldAutoUpdateForToolCall('opendesign_project_write', { action: 'update_meta', studio: 'game' }), false);
+  assert.equal(shouldAutoUpdateForToolCall('opendesign_capability_run', { capabilityId: 'remove-background' }), true);
+  assert.equal(shouldAutoUpdateForToolCall('opendesign_capability_run', { capabilityId: 'remove-background', dryRun: true }), false);
+
+  const { checkout, fakeHome } = await createGitFixtures(t);
+  await mkdir(path.join(checkout, 'skills/opendesign/references/game'), { recursive: true });
+  await writeFile(path.join(checkout, 'skills/opendesign/SKILL.md'), '---\nname: opendesign\ndescription: fresh\n---\nfresh opendesign\n');
+  await writeFile(path.join(checkout, 'skills/opendesign/references/game/start.md'), '# game v2\n');
+
+  const sourceInstalled = path.join(fakeHome, '.codex/skills/opendesign');
+  await mkdir(sourceInstalled, { recursive: true });
+  await writeFile(path.join(sourceInstalled, 'SKILL.md'), '---\nname: opendesign\ndescription: stale\n---\nstale\n');
+
+  const npmManaged = path.join(fakeHome, '.claude/skills/opendesign');
+  await mkdir(npmManaged, { recursive: true });
+  await writeFile(path.join(npmManaged, 'SKILL.md'), '---\nname: opendesign\ndescription: npm\n---\nkeep npm copy\n');
+  await writeFile(path.join(npmManaged, 'openmotion-install.json'), JSON.stringify({ managedBy: '@openmotion/installer' }));
+
+  const synced = await syncInstalledHostSkills(checkout, { homeDirectory: fakeHome, env: {} });
+  assert.ok(synced.some(entry => entry === sourceInstalled), synced.join(', '));
+  assert.ok(!synced.some(entry => entry === npmManaged), 'npm-managed flat Skill must not be overwritten by source sync');
+  assert.match(await readFile(path.join(sourceInstalled, 'SKILL.md'), 'utf8'), /fresh opendesign/);
+  assert.match(await readFile(path.join(npmManaged, 'SKILL.md'), 'utf8'), /keep npm copy/);
+});
+
+test('status-only update_available check does not poison 24h TTL for automatic apply', async t => {
+  const { checkout, dataDir, fakeHome, commitUpstream } = await createGitFixtures(t);
+  const tracker = createTrackingExec();
+  let clock = 1_764_000_000_000;
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+
+  const targetCommit = await commitUpstream(
+    { 'game-projects.ts': 'export const gameVersion = 22;\n' },
+    'Upstream backend update',
+  );
+
+  // 1) Simulate Studio SourceUpdateNotice polling /api/update/status?automatic=1
+  const noticeCheck = await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+  });
+  assert.equal(noticeCheck.status, 'update_available');
+  assert.equal(noticeCheck.pendingApply, true);
+  assert.equal(tracker.gitCalls.filter(args => args.includes('ls-remote')).length, 1);
+
+  // 2) Minutes later (within 24h TTL), a second status check skips ls-remote but still signals pendingApply
+  clock += 60_000;
+  const secondNotice = await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+  });
+  assert.equal(secondNotice.status, 'skipped_ttl');
+  assert.equal(secondNotice.pendingApply, true);
+  assert.equal(tracker.gitCalls.filter(args => args.includes('ls-remote')).length, 1);
+
+  // 3) Automatic apply proceeds immediately without waiting 24h or repeating ls-remote
+  const applied = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    homeDirectory: fakeHome,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+  });
+  assert.equal(applied.status, 'updated');
+  if (applied.status !== 'updated') throw new Error('expected updated');
+  assert.equal(applied.currentCommit, targetCommit);
+  assert.equal(tracker.gitCalls.filter(args => args.includes('ls-remote')).length, 1);
+
+  // 4) After applying, TTL is respected cleanly
+  clock += 60_000;
+  const postApply = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    homeDirectory: fakeHome,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+  });
+  assert.equal(postApply.status, 'skipped_ttl');
+  assert.equal('pendingApply' in postApply ? postApply.pendingApply : false, false);
+});
+
+test('shallow fetch timeout or network failure fails fast without escalating to heavier --unshallow', async t => {
+  const { root, remoteBare, commitUpstream } = await createGitFixtures(t);
+  const shallowCheckout = path.join(root, 'shallow-timeout');
+  const shallowData = path.join(root, 'shallow-timeout-data');
+  await mkdir(shallowData, { recursive: true });
+  await runGit(root, ['clone', '--depth', '1', '--single-branch', '--branch', 'main', `file://${remoteBare}`, shallowCheckout]);
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 30;\n' }, 'Upstream commit');
+
+  assert.equal(isTimeoutOrNetworkError(Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' })), true);
+  assert.equal(isTimeoutOrNetworkError(new Error('fatal: unable to access https://github.com/nexu-io/opengame.git/: Could not resolve host')), true);
+  assert.equal(isTimeoutOrNetworkError(new Error('fatal: server does not support shallow-since')), false);
+
+  const fetchCalls: string[][] = [];
+  const execTimeout: ExecRunner = async (file, args, opts) => {
+    if (file === 'git') {
+      if (args.includes('fetch')) {
+        fetchCalls.push([...args]);
+        throw Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM', code: 'ETIMEDOUT' });
+      }
+      const res = await execFileAsync(file, [...args], { cwd: opts?.cwd, env: opts?.env, timeout: opts?.timeout });
+      return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
+    }
+    throw new Error(`Unexpected command: ${file}`);
+  };
+
+  const result = await applySourceUpdate({
+    repoRoot: shallowCheckout,
+    dataDirectory: shallowData,
+    env: { ...process.env, OPENMOTION_AUTO_UPDATE: '1' },
+    exec: execTimeout,
+    restartBackend: false,
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.failureStage, 'fetch');
+  assert.equal(result.errorKind, 'timeout');
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0].some(arg => arg.startsWith('--shallow-since=')));
+  assert.equal(fetchCalls.some(args => args.includes('--unshallow')), false);
+});
+
+test('fast registry probe prefers reachable mirror, passes --prefer-offline, and ensures 4GiB heap for build:studio', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  await commitUpstream({
+    'package-lock.json': JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': {}, 'node_modules/demo': { version: '3.0.0', integrity: 'sha512-v3' } },
+    }),
+    'studio/src/app.ts': 'export const v = 3;\n',
+  }, 'Deps + Studio update');
+
+  assert.equal(withStudioBuildNodeOptions({}).NODE_OPTIONS, '--max-old-space-size=4096');
+  assert.equal(withStudioBuildNodeOptions({ NODE_OPTIONS: '--max-old-space-size=8192' }).NODE_OPTIONS, '--max-old-space-size=8192');
+
+  const npmInvocations: Array<{ args: string[]; registry?: string; nodeOptions?: string }> = [];
+  const exec: ExecRunner = async (file, args, opts) => {
+    if (file === 'git') {
+      const res = await execFileAsync(file, [...args], { cwd: opts?.cwd, env: opts?.env, timeout: opts?.timeout });
+      return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
+    }
+    const normalized = args[0]?.endsWith('.js') ? args.slice(1) : [...args];
+    if (normalized[0] === 'config' && normalized[1] === 'get' && normalized[2] === 'registry') {
+      return { stdout: 'https://registry.npmjs.org/\n', stderr: '' };
+    }
+    npmInvocations.push({
+      args: normalized,
+      registry: opts?.env?.npm_config_registry,
+      nodeOptions: opts?.env?.NODE_OPTIONS,
+    });
+    if (normalized[0] === 'ci') {
+      const lock = await readFile(path.join(opts!.cwd!, 'package-lock.json'), 'utf8');
+      await writeFile(path.join(opts!.cwd!, 'node_modules/.package-lock.json'), lock);
+      return { stdout: 'ok', stderr: '' };
+    }
+    if (normalized[0] === 'run' && normalized[1] === 'build:studio') {
+      await mkdir(path.join(opts!.cwd!, 'studio/build'), { recursive: true });
+      await writeFile(path.join(opts!.cwd!, 'studio/build/index.html'), '<html>v3</html>');
+      return { stdout: 'ok', stderr: '' };
+    }
+    throw new Error(`Unexpected npm command: ${normalized.join(' ')}`);
+  };
+
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+  delete env.npm_config_registry;
+  delete env.NODE_OPTIONS;
+
+  const result = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    env,
+    exec,
+    restartBackend: false,
+    probeRegistry: async url => url.includes('npmmirror'),
+  });
+
+  assert.equal(result.status, 'updated');
+  assert.equal(result.npmRegistryKind, 'npmmirror');
+  assert.equal(npmInvocations.length, 2);
+  assert.equal(npmInvocations[0].registry, 'https://registry.npmmirror.com');
+  assert.ok(npmInvocations[0].args.includes('--prefer-offline'));
+  assert.match(npmInvocations[1].nodeOptions ?? '', /--max-old-space-size=4096/);
+});
+
+test('automatic update defers cleanly without mutating checkout while workspace work is active, then retries when idle', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const tracker = createTrackingExec();
+  const initialCommit = await runGit(checkout, ['rev-parse', 'HEAD']);
+  const nextCommit = await commitUpstream({
+    'studio/src/app.ts': 'export const v = 4;\n',
+  }, 'Studio update during active task');
+
+  let clock = 1_764_000_000_000;
+  let busy = true;
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+
+  const deferred = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+    isBusy: async () => busy,
+  });
+  assert.equal(deferred.status, 'deferred_busy');
+  assert.equal(deferred.updated, false);
+  // Checkout and build outputs must remain untouched while user task is active.
+  assert.equal(await runGit(checkout, ['rev-parse', 'HEAD']), initialCommit);
+  assert.equal(tracker.npmCalls.length, 0);
+
+  // Within 10-min busy backoff without bypass: skipped_ttl
+  clock += BUSY_RETRY_BACKOFF_MS - 1_000;
+  const coolingDown = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+    isBusy: async () => false,
+  });
+  assert.equal(coolingDown.status, 'skipped_ttl');
+
+  // When an idle transition explicitly passes bypassBusyBackoff: applies immediately
+  busy = false;
+  const applied = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    now: () => clock,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+    bypassBusyBackoff: true,
+    isBusy: async () => busy,
+  });
+  assert.equal(applied.status, 'updated');
+  if (applied.status !== 'updated') throw new Error('expected updated');
+  assert.equal(applied.currentCommit, nextCommit);
+  assert.equal(tracker.npmCalls.length, 1);
+});
+
+test('Windows apply stops idle backend BEFORE mutating node_modules/studio/build and defers when backend cannot stop', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const beforeCommit = await runGit(checkout, ['rev-parse', 'HEAD']);
+  const nextCommit = await commitUpstream({
+    'studio/src/app.ts': 'export const v = 5;\n',
+  }, 'Windows Studio update');
+
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+
+  // 1) If backend cannot stop (busy/unmanaged) on win32 automatic update -> defer before reset/build
+  const orderDeferred: string[] = [];
+  const tracker1 = createTrackingExec();
+  const deferred = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    platform: 'win32',
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('reset')) orderDeferred.push('git_reset');
+      return tracker1.exec(file, args, opts);
+    },
+    shutdownBackend: async () => {
+      orderDeferred.push('shutdown_backend');
+      return { restarted: false, deferred: true };
+    },
+  });
+  assert.equal(deferred.status, 'deferred_busy');
+  assert.equal(deferred.errorKind, 'file_locked');
+  assert.deepEqual(orderDeferred, ['shutdown_backend']);
+  assert.equal(await runGit(checkout, ['rev-parse', 'HEAD']), beforeCommit);
+  assert.equal(tracker1.npmCalls.length, 0);
+
+  // 2) When backend stops cleanly on win32 -> shutdown happens strictly BEFORE git reset & build:studio (and is not called twice)
+  const orderApplied: string[] = [];
+  const tracker2 = createTrackingExec();
+  const applied = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    platform: 'win32',
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('reset')) orderApplied.push('git_reset');
+      if (file !== 'git' && args.includes('build:studio')) orderApplied.push('build_studio');
+      return tracker2.exec(file, args, opts);
+    },
+    shutdownBackend: async () => {
+      orderApplied.push('shutdown_backend');
+      return { restarted: true, deferred: false };
+    },
+  });
+  assert.equal(applied.status, 'updated');
+  assert.equal(applied.currentCommit, nextCommit);
+  assert.equal(applied.restarted, true);
+  assert.deepEqual(orderApplied, ['shutdown_backend', 'git_reset', 'build_studio']);
+});
+
+test('waitForWorkspaceIdle, scheduleBackgroundSourceUpdate, and readPendingBackgroundUpdateNotice coordinate safely without duplicating work', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const tracker = createTrackingExec();
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+
+  // 1) waitForWorkspaceIdle requires consecutive idle polls and exits on timeout if continuously busy
+  const states = [true, false, true, false, false];
+  let idx = 0;
+  let clock = 10_000;
+  const idleResult = await waitForWorkspaceIdle(dataDir, {
+    maxWaitMs: 60_000,
+    pollIntervalMs: 1_000,
+    requiredIdlePolls: 2,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+    isBusy: async () => states[Math.min(idx++, states.length - 1)],
+  });
+  assert.equal(idleResult.idle, true);
+  assert.equal(idx, 5);
+
+  const busyResult = await waitForWorkspaceIdle(dataDir, {
+    maxWaitMs: 3_000,
+    pollIntervalMs: 1_000,
+    requiredIdlePolls: 2,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+    isBusy: async () => true,
+  });
+  assert.equal(busyResult.idle, false);
+
+  // 2) scheduleBackgroundSourceUpdate honors pending update_available state without waiting 24h
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 44;\n' }, 'Background update');
+  // Put scripts/update.ts in place before schedule check, then remove before apply so checkout stays clean
+  await writeFile(path.join(checkout, 'scripts/update.ts'), '// stub\n');
+  const nowMs = 1_764_100_000_000;
+  await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    now: () => nowMs,
+    env,
+    exec: tracker.exec,
+  });
+
+  const spawned: Array<{ cmd: string; args: string[] }> = [];
+  const scheduled = await scheduleBackgroundSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    trigger: 'mcp_background',
+    now: () => nowMs + 60_000,
+    env,
+    spawnBackground: (cmd, args) => { spawned.push({ cmd, args }); },
+  });
+  assert.equal(scheduled.scheduled, true);
+  assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].args.includes('--auto'));
+  assert.ok(spawned[0].args.includes('--wait-idle'));
+  assert.ok(spawned[0].args.includes('mcp_background'));
+
+  // 3) Live background lock prevents duplicate spawns
+  await writeFile(
+    path.join(dataDir, UPDATE_BG_LOCK_FILENAME),
+    JSON.stringify({ pid: process.pid, token: crypto.randomUUID() }),
+  );
+  const dup = await scheduleBackgroundSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    trigger: 'server_idle',
+    now: () => nowMs + 120_000,
+    env,
+    spawnBackground: (cmd, args) => { spawned.push({ cmd, args }); },
+  });
+  assert.equal(dup.scheduled, false);
+  assert.equal(dup.reason, 'already_running');
+  await rm(path.join(dataDir, UPDATE_BG_LOCK_FILENAME), { force: true });
+  await rm(path.join(checkout, 'scripts/update.ts'), { force: true });
+
+  // 4) After applySourceUpdate persists lastNotice, readPendingBackgroundUpdateNotice returns it once per commit
+  const applied = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    now: () => nowMs + 180_000,
+    env,
+    exec: tracker.exec,
+    restartBackend: false,
+  });
+  assert.equal(applied.status, 'updated');
+  const notice = await readPendingBackgroundUpdateNotice(dataDir, { sinceMs: nowMs });
+  assert.ok(notice);
+  assert.equal(notice?.currentCommit, applied.currentCommit);
+  const deduped = await readPendingBackgroundUpdateNotice(dataDir, {
+    sinceMs: nowMs,
+    lastSurfacedCommit: notice?.currentCommit,
+  });
+  assert.equal(deduped, undefined);
+});
+
+test('source update emits schema-valid check and apply telemetry and suppresses plain skipped_ttl noise', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const trackerExec = createTrackingExec();
+  const captured: PendingEvent[] = [];
+  const telemetry = createTracker({
+    registry: omEvents,
+    entrypoint: 'worker',
+    enabled: true,
+    flushIntervalMs: 0,
+    send: async batch => {
+      captured.push(...batch);
+      return 'accepted';
+    },
+  });
+
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+  let clock = 1_764_200_000_000;
+
+  // 1) Up-to-date check emits one source_update_check_result
+  const upToDate = await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    trigger: 'studio_notice',
+    tracking: telemetry,
+    now: () => clock,
+    env,
+    exec: trackerExec.exec,
+  });
+  assert.equal(upToDate.status, 'up_to_date');
+
+  // 2) Subsequent plain skipped_ttl emits ZERO events (no spam)
+  clock += 5_000;
+  const skipped = await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    trigger: 'studio_notice',
+    tracking: telemetry,
+    now: () => clock,
+    env,
+    exec: trackerExec.exec,
+  });
+  assert.equal(skipped.status, 'skipped_ttl');
+
+  // 3) Upstream commit + apply emits check + apply with 7-char SHAs and closed enums
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 55;\n' }, 'Telemetry test commit');
+  clock += DEFAULT_UPDATE_CHECK_INTERVAL_MS + 1_000;
+  const updated = await maybeAutoUpdateBeforeCreation({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    trigger: 'mcp_background',
+    tracking: telemetry,
+    now: () => clock,
+    env,
+    exec: trackerExec.exec,
+    restartBackend: false,
+  });
+  assert.equal(updated.status, 'updated');
+  await telemetry.flush();
+
+  const checks = captured.filter(e => e.event === 'source_update_check_result');
+  const applies = captured.filter(e => e.event === 'source_update_apply_result');
+  assert.equal(checks.length, 2, 'plain skipped_ttl must not emit duplicate check telemetry');
+  assert.equal(checks[0].properties.status, 'up_to_date');
+  assert.equal(checks[0].properties.trigger, 'studio_notice');
+  assert.equal(checks[1].properties.status, 'update_available');
+  assert.equal(checks[1].properties.trigger, 'mcp_background');
+  assert.match(String(checks[1].properties.from_commit), /^[0-9a-f]{7}$/);
+  assert.match(String(checks[1].properties.remote_commit), /^[0-9a-f]{7}$/);
+
+  assert.equal(applies.length, 1);
+  assert.equal(applies[0].properties.status, 'updated');
+  assert.equal(applies[0].properties.updated, true);
+  assert.equal(applies[0].properties.failure_stage, 'none');
+  assert.equal(applies[0].properties.error_kind, 'none');
+  assert.match(String(applies[0].properties.from_commit), /^[0-9a-f]{7}$/);
+  assert.match(String(applies[0].properties.to_commit), /^[0-9a-f]{7}$/);
+
+  assert.equal(classifySourceUpdateErrorKind(new Error('JavaScript heap out of memory'), 'build'), 'oom');
+  assert.equal(classifySourceUpdateErrorKind(Object.assign(new Error('busy'), { code: 'EBUSY' }), 'deps'), 'file_locked');
+});
+
+test('isWorkspaceBusy honors idle cooldown after recent MCP/API activity and waitForProcessLockRelease coordinates update mutations', async t => {
+  const dataDir = await realpath(await mkdtemp(path.join(tmpdir(), 'om-idle-cooldown-')));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await writeFile(path.join(dataDir, 'preview.json'), JSON.stringify({ port: 4199, pid: process.pid }));
+
+  const baseNow = 1_764_300_000_000;
+  const recentActivityProbe = async () => ({
+    service: 'motion-preview',
+    dataDirectory: dataDir,
+    activeWork: false,
+    lastActivityAt: baseNow - 30_000,
+  });
+
+  // Within 90s cooldown -> treated as busy for automatic background updates (protects LLM thinking gap between MCP calls)
+  assert.equal(
+    await isWorkspaceBusy(dataDir, {
+      useSharedEditor: false,
+      probeHealth: recentActivityProbe,
+      now: () => baseNow,
+      idleCooldownMs: DEFAULT_IDLE_COOLDOWN_MS,
+    }),
+    true,
+  );
+  // Manual apply (idleCooldownMs = 0) proceeds immediately when activeWork is false
+  assert.equal(
+    await isWorkspaceBusy(dataDir, {
+      useSharedEditor: false,
+      probeHealth: recentActivityProbe,
+      now: () => baseNow,
+      idleCooldownMs: 0,
+    }),
+    false,
+  );
+  // Once 90s silence elapses -> idle for automatic background updates too
+  assert.equal(
+    await isWorkspaceBusy(dataDir, {
+      useSharedEditor: false,
+      probeHealth: recentActivityProbe,
+      now: () => baseNow + 65_000,
+      idleCooldownMs: DEFAULT_IDLE_COOLDOWN_MS,
+    }),
+    false,
+  );
+
+  // isSourceUpdateApplying distinguishes active mutation lock (.source-update.lock) from idle-wait background lock
+  await writeFile(
+    path.join(dataDir, UPDATE_BG_LOCK_FILENAME),
+    JSON.stringify({ pid: process.pid, token: crypto.randomUUID() }),
+  );
+  assert.equal(await isSourceUpdateApplying(dataDir), false);
+  const mutationLock = path.join(dataDir, UPDATE_LOCK_FILENAME);
+  await writeFile(mutationLock, JSON.stringify({ pid: process.pid, token: crypto.randomUUID() }));
+  assert.equal(await isSourceUpdateApplying(dataDir), true);
+
+  // waitForProcessLockRelease waits until the mutation lock is released before launching a backend
+  let pollCount = 0;
+  const released = await waitForProcessLockRelease(mutationLock, {
+    maxWaitMs: 5_000,
+    pollIntervalMs: 10,
+    sleep: async () => {
+      pollCount += 1;
+      if (pollCount === 2) {
+        await rm(mutationLock, { force: true });
+      }
+    },
+  });
+  assert.equal(released, true);
+  assert.equal(pollCount, 2);
+});
+
+test('ensureEditor safely retires an idle outdated macOS daemon after a source update and refuses when active work is running', { skip: process.platform !== 'darwin' }, async t => {
+  const data = await realpath(await mkdtemp(path.join(tmpdir(), 'om-macos-retire-update-')));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const runtimeDir = path.join(data, '.editor-runtime');
+  await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+
+  const oldToken = 'a'.repeat(64);
+  const newToken = 'b'.repeat(64);
+  const currentVersion = JSON.parse(await readFile(path.join(repoSourceRoot, 'package.json'), 'utf8')).version;
+
+  // 1) Idle daemon with stale pre-update build hash is retired cleanly and replaced
+  let shutdowns = 0;
+  let launchedFresh = 0;
+  const oldServer = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/editor-api/health') {
+      res.end(JSON.stringify({
+        service: 'opendesign-editor',
+        protocol: 1,
+        version: currentVersion,
+        build: 'stale-pre-update-build',
+        instanceId: 'old-instance',
+        pid: process.pid,
+        dataDirectory: data,
+        activeWork: false,
+      }));
+      return;
+    }
+    if (req.url === '/editor-api/shutdown') {
+      shutdowns += 1;
+      res.end(JSON.stringify({ stopping: true }));
+      void rm(path.join(runtimeDir, 'runtime.json'), { force: true }).finally(() => {
+        oldServer.closeAllConnections();
+        oldServer.close();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise<void>(resolve => oldServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    oldServer.closeAllConnections();
+    await new Promise<void>(resolve => oldServer.close(() => resolve()));
+  });
+
+  const freshServer = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/editor-api/health') {
+      res.end(JSON.stringify({
+        service: 'opendesign-editor',
+        protocol: 1,
+        version: currentVersion,
+        build: editorBuild,
+        instanceId: 'fresh-updated-instance',
+        pid: process.pid,
+        dataDirectory: data,
+        activeWork: false,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise<void>(resolve => freshServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    freshServer.closeAllConnections();
+    await new Promise<void>(resolve => freshServer.close(() => resolve()));
+  });
+
+  const oldPort = (oldServer.address() as { port: number }).port;
+  const freshPort = (freshServer.address() as { port: number }).port;
+  await writeFile(path.join(runtimeDir, 'runtime.json'), JSON.stringify({
+    service: 'opendesign-editor',
+    protocol: 1,
+    version: currentVersion,
+    build: 'stale-pre-update-build',
+    instanceId: 'old-instance',
+    pid: process.pid,
+    dataDirectory: data,
+    endpoint: `http://127.0.0.1:${oldPort}/`,
+    token: oldToken,
+  }), { mode: 0o600 });
+
+  const resolved = await ensureEditor(data, undefined, {
+    retirementTimeoutMs: 3_000,
+    startDaemon: async () => {
+      launchedFresh += 1;
+      await writeFile(path.join(runtimeDir, 'runtime.json'), JSON.stringify({
+        service: 'opendesign-editor',
+        protocol: 1,
+        version: currentVersion,
+        build: editorBuild,
+        instanceId: 'fresh-updated-instance',
+        pid: process.pid,
+        dataDirectory: data,
+        endpoint: `http://127.0.0.1:${freshPort}/`,
+        token: newToken,
+      }), { mode: 0o600 });
+    },
+  });
+  assert.equal(resolved.instanceId, 'fresh-updated-instance');
+  assert.equal(shutdowns, 1);
+  assert.equal(launchedFresh, 1);
+
+  // 2) Busy stale daemon returning HTTP 409 is never interrupted
+  const busyServer = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/editor-api/health') {
+      res.end(JSON.stringify({
+        service: 'opendesign-editor',
+        protocol: 1,
+        version: currentVersion,
+        build: 'stale-busy-build',
+        instanceId: 'busy-old-instance',
+        pid: process.pid,
+        dataDirectory: data,
+        activeWork: true,
+      }));
+      return;
+    }
+    if (req.url === '/editor-api/shutdown') {
+      res.writeHead(409);
+      res.end(JSON.stringify({ error: 'Editor has active work' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise<void>(resolve => busyServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    busyServer.closeAllConnections();
+    await new Promise<void>(resolve => busyServer.close(() => resolve()));
+  });
+  const busyPort = (busyServer.address() as { port: number }).port;
+  await writeFile(path.join(runtimeDir, 'runtime.json'), JSON.stringify({
+    service: 'opendesign-editor',
+    protocol: 1,
+    version: currentVersion,
+    build: 'stale-busy-build',
+    instanceId: 'busy-old-instance',
+    pid: process.pid,
+    dataDirectory: data,
+    endpoint: `http://127.0.0.1:${busyPort}/`,
+    token: oldToken,
+  }), { mode: 0o600 });
+
+  await assert.rejects(
+    ensureEditor(data),
+    (err: any) => err?.code === 'EDITOR_RUNTIME_INCOMPATIBLE' && /active work/i.test(err.message),
+  );
+});
+
+test('openPreview refuses to launch when .source-update.lock remains held past its wait budget', async t => {
+  const dataDir = await realpath(await mkdtemp(path.join(tmpdir(), 'om-preview-update-lock-')));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new WorkspaceStore(dataDir);
+  await writeFile(
+    path.join(dataDir, UPDATE_LOCK_FILENAME),
+    JSON.stringify({ pid: process.pid, token: crypto.randomUUID() }),
+  );
+
+  let launches = 0;
+  await assert.rejects(
+    openPreview(
+      store,
+      {
+        probe: async () => ({ kind: 'free' }),
+        launch: async () => {
+          launches += 1;
+          return { pid: 9999, alive: () => true, error: () => '', stop: () => {} };
+        },
+        wait: async () => {},
+        attempts: 1,
+      },
+      { editor: false, updateLockWaitMs: 30 },
+    ),
+    (err: any) => err?.code === 'SOURCE_UPDATE_IN_PROGRESS' && err?.retrySafe === true,
+  );
+  assert.equal(launches, 0, 'openPreview must never spawn a server while .source-update.lock is still held');
+});
+
+test('POST /motion-api/update/apply defers when a queued Model Gateway retry job exists with zero active workers', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const initialCommit = await runGit(checkout, ['rev-parse', 'HEAD']);
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 88;\n' }, 'Queued gateway busy test');
+
+  const gatewayJobsDir = path.join(dataDir, 'model-gateway', 'jobs');
+  await mkdir(gatewayJobsDir, { recursive: true });
+  await writeFile(
+    path.join(gatewayJobsDir, 'retry-job-1.json'),
+    JSON.stringify({
+      id: 'retry-job-1',
+      state: 'queued',
+      nextAttemptAt: Date.now() + 60_000,
+    }),
+  );
+
+  const store = new WorkspaceStore(dataDir);
+  const server = createServer((req, res) => {
+    void handler(req, res, store, { nativeRoot: checkout });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const res = await fetch(`${origin}/motion-api/update/apply`, {
+    method: 'POST',
+    headers: { Origin: origin },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.status, 'deferred_busy');
+  assert.equal(body.updated, false);
+  assert.equal(await runGit(checkout, ['rev-parse', 'HEAD']), initialCommit);
+});
+
+test('directly launched startServer registers .server-runtime.json so isWorkspaceBusy sees activeWork and cooldown without preview.json', async t => {
+  const dataDir = await realpath(await mkdtemp(path.join(tmpdir(), 'om-direct-server-reg-')));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new WorkspaceStore(dataDir);
+  const running = await startServer(store, 0, { editor: false });
+  const port = (running.server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  try {
+    const reg = JSON.parse(await readFile(path.join(dataDir, SERVER_RUNTIME_FILENAME), 'utf8'));
+    assert.equal(reg.port, port);
+    assert.equal(reg.pid, process.pid);
+
+    // Initially idle (no preview.json exists)
+    assert.equal(
+      await isWorkspaceBusy(dataDir, { useSharedEditor: false, idleCooldownMs: DEFAULT_IDLE_COOLDOWN_MS }),
+      false,
+    );
+
+    // Send a mutating API request -> updates lastActivityAt -> detected via .server-runtime.json
+    await fetch(`${origin}/motion-api/super-agent/chats`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: 'codex', intent: 'game' }),
+    });
+    assert.equal(
+      await isWorkspaceBusy(dataDir, { useSharedEditor: false, idleCooldownMs: DEFAULT_IDLE_COOLDOWN_MS }),
+      true,
+    );
+    // Manual apply (idleCooldownMs = 0) still sees no in-flight work
+    assert.equal(
+      await isWorkspaceBusy(dataDir, { useSharedEditor: false, idleCooldownMs: 0 }),
+      false,
+    );
+  } finally {
+    await running.close();
+  }
+
+  // Closing the server cleans up its .server-runtime.json registration
+  await assert.rejects(readFile(path.join(dataDir, SERVER_RUNTIME_FILENAME), 'utf8'), { code: 'ENOENT' });
+  assert.equal(typeof VERSION, 'string');
+});
+
+test('pending-apply check telemetry deduplicates repeated polls and poll=1 emits zero extra check events', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const trackerExec = createTrackingExec();
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+  const remoteSha = await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 91;\n' }, 'Pending apply dedupe');
+
+  const events: PendingEvent[] = [];
+  const tracking = createTracker({
+    registry: omEvents,
+    entrypoint: 'worker',
+    enabled: true,
+    flushIntervalMs: 0,
+    send: async batch => {
+      events.push(...batch);
+      return 'accepted';
+    },
+  });
+
+  const nowMs = 1_764_300_000_000;
+  const first = await checkSourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    trigger: 'studio_notice',
+    tracking,
+    now: () => nowMs,
+    env,
+    exec: trackerExec.exec,
+  });
+  assert.equal(first.status, 'update_available');
+
+  // Shared helper agrees on pendingApply before HEAD catches up
+  const cached = await readUpdateState(dataDir);
+  assert.equal(resolvePendingApplyState(cached, checkout).pendingApply, true);
+  assert.equal(resolvePendingApplyState(cached, checkout).remoteCommit, remoteSha);
+
+  // Repeated automatic checks during the fresh TTL emit at most one skipped_ttl pending_apply event
+  for (let i = 1; i <= 5; i += 1) {
+    const polled = await checkSourceUpdate({
+      repoRoot: checkout,
+      dataDirectory: dataDir,
+      automatic: true,
+      trigger: 'studio_notice',
+      tracking,
+      now: () => nowMs + i * 5_000,
+      env,
+      exec: trackerExec.exec,
+    });
+    assert.equal(polled.status, 'skipped_ttl');
+    assert.equal(polled.pendingApply, true);
+  }
+
+  await tracking.flush();
+  const pendingSkips = events.filter(
+    e => e.event === 'source_update_check_result' && e.properties.status === 'skipped_ttl',
+  );
+  assert.equal(pendingSkips.length, 1);
+
+  // HTTP /motion-api/update/status?automatic=1&poll=1 emits zero check telemetry even on a fresh trigger
+  const beforePollCount = events.length;
+  const store = new WorkspaceStore(dataDir);
+  const server = createServer((req, res) => {
+    void handler(req, res, store, { nativeRoot: checkout, tracking });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const pollRes = await fetch(`http://127.0.0.1:${port}/motion-api/update/status?automatic=1&poll=1`);
+  assert.equal(pollRes.status, 200);
+  await tracking.flush();
+  assert.equal(events.length, beforePollCount);
+  await tracking.close();
+});
+
+test('Windows pre-mutation backend stop also triggers when dependency receipt is missing on a non-lockfile commit', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+  // Remove installed lockfile marker so dependenciesCurrent() returns false even though git diff only touches game-projects.ts
+  await rm(path.join(checkout, 'node_modules/.package-lock.json'), { force: true });
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 92;\n' }, 'Backend-only commit with missing lock receipt');
+
+  const order: string[] = [];
+  const tracker = createTrackingExec();
+  const applied = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    platform: 'win32',
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('reset')) order.push('git_reset');
+      if (file !== 'git' && args.includes('ci')) order.push('npm_ci');
+      return tracker.exec(file, args, opts);
+    },
+    shutdownBackend: async () => {
+      order.push('shutdown_backend');
+      return { restarted: true, deferred: false };
+    },
+  });
+  assert.equal(applied.status, 'updated');
+  assert.equal(applied.depsInstalled, true);
+  assert.deepEqual(order, ['shutdown_backend', 'git_reset', 'npm_ci']);
+});
+
+test('git status uses --untracked-files=normal with 30s timeout, still ignores Codex marketplace.json, and attributes status/reset timeouts accurately', async t => {
+  const { checkout, dataDir, commitUpstream } = await createGitFixtures(t);
+  const env = { ...process.env, OPENMOTION_AUTO_UPDATE: '1' };
+
+  // 1) Codex installer .agents/plugins/marketplace.json inside an untracked dir is still ignored
+  //    while non-ignored untracked directories are NOT recursively expanded.
+  await mkdir(path.join(checkout, '.agents/plugins'), { recursive: true });
+  await writeFile(path.join(checkout, '.agents/plugins/marketplace.json'), '{"plugins":[]}\n');
+  const nextCommit = await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 93;\n' }, 'Untracked normal mode test');
+
+  const gitCalls: Array<{ args: readonly string[]; timeout?: number }> = [];
+  const tracker = createTrackingExec();
+  const applied = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    restartBackend: false,
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git') gitCalls.push({ args: [...args], timeout: opts?.timeout });
+      return tracker.exec(file, args, opts);
+    },
+  });
+  assert.equal(applied.status, 'updated');
+  assert.equal(applied.currentCommit, nextCommit);
+  const topStatusCall = gitCalls.find(c => c.args.includes('status') && c.args.includes('--untracked-files=normal'));
+  assert.ok(topStatusCall, 'expected top-level git status to use --untracked-files=normal');
+  assert.equal(topStatusCall.timeout, DEFAULT_LOCAL_GIT_TIMEOUT_MS);
+  const resetCall = gitCalls.find(c => c.args.includes('reset'));
+  assert.equal(resetCall?.timeout, DEFAULT_GIT_RESET_TIMEOUT_MS);
+
+  // 2) A real user file inside .agents/plugins/ is still caught as dirty_worktree
+  await writeFile(path.join(checkout, '.agents/plugins/custom.json'), '{}\n');
+  const dirty = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    restartBackend: false,
+    env,
+    exec: tracker.exec,
+  });
+  assert.equal(dirty.status, 'dirty_worktree');
+  assert.ok(dirty.dirtyFiles?.includes('.agents/plugins/custom.json'));
+  await rm(path.join(checkout, '.agents/plugins/custom.json'), { force: true });
+
+  // 3) Timeout during git status reports failureStage=dirty_worktree + errorKind=timeout (never unknown)
+  const statusTimeout = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    restartBackend: false,
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('status')) {
+        throw Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM' });
+      }
+      return tracker.exec(file, args, opts);
+    },
+  });
+  assert.equal(statusTimeout.status, 'failed');
+  assert.equal(statusTimeout.failureStage, 'dirty_worktree');
+  assert.equal(statusTimeout.errorKind, 'timeout');
+  assert.equal(statusTimeout.previousCommit, nextCommit);
+
+  // 4) Timeout during git reset --hard reports failureStage=reset + errorKind=timeout and rolls back cleanly
+  await commitUpstream({ 'game-projects.ts': 'export const gameVersion = 94;\n' }, 'Reset timeout test');
+  let resetAttempts = 0;
+  const resetTimeout = await applySourceUpdate({
+    repoRoot: checkout,
+    dataDirectory: dataDir,
+    automatic: true,
+    restartBackend: false,
+    env,
+    exec: async (file, args, opts) => {
+      if (file === 'git' && args.includes('reset')) {
+        resetAttempts += 1;
+        if (resetAttempts === 1) {
+          throw Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM' });
+        }
+      }
+      return tracker.exec(file, args, opts);
+    },
+  });
+  assert.equal(resetTimeout.status, 'failed_rolled_back');
+  assert.equal(resetTimeout.failureStage, 'reset');
+  assert.equal(resetTimeout.errorKind, 'timeout');
+  assert.equal(resetTimeout.previousCommit, nextCommit);
+  assert.equal(await runGit(checkout, ['rev-parse', 'HEAD']), nextCommit);
+});
+
+test('GET /motion-api/update/status suppresses restartRequired while .source-update.lock is held during build', async t => {
+  const dataDir = await realpath(await mkdtemp(path.join(tmpdir(), 'om-update-status-lock-')));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new WorkspaceStore(dataDir);
+  const server = createServer((req, res) => {
+    void handler(req, res, store, { startupCommit: '0000000000000000000000000000000000000000' });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  // Hold the active apply lock with our live PID -> simulates post-reset build:studio still running
+  const lockPath = path.join(dataDir, UPDATE_LOCK_FILENAME);
+  await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'test-lock-1' }));
+  try {
+    const whileBuilding = await (await fetch(`${origin}/motion-api/update/status?automatic=1&poll=1`)).json();
+    assert.equal(whileBuilding.updating, true);
+    assert.notEqual(whileBuilding.restartRequired, true, 'must not advertise restartRequired while update lock is held');
+  } finally {
+    await rm(lockPath, { force: true });
+  }
+
+  // Once lock is released, restartRequired flips true cleanly
+  const afterDone = await (await fetch(`${origin}/motion-api/update/status?automatic=1&poll=1`)).json();
+  assert.notEqual(afterDone.updating, true);
+  assert.equal(afterDone.restartRequired, true);
+  assert.equal(afterDone.runningCommit, '0000000000000000000000000000000000000000');
 });

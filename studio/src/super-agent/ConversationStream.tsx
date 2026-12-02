@@ -1,7 +1,7 @@
 import { createPortal } from 'react-dom';
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import type { AgentRuntimeInfo } from '../../../shared/agent-runtimes';
 import { designRoutes, findDesignScenario, isDesignScenario } from '../../../shared/design-project';
 import { designClient } from '../design/designClient';
@@ -64,19 +64,44 @@ import {
   buildGameContextTags,
   buildGameHiddenInstructions,
   buildGameUserPrompt,
+  isBuiltInTemplateCopyInstruction,
+  planRemixCopySend,
   localizedGameTitle,
   matchesDefaultGameDescription,
   toGameArtifact,
   toGameResourceAttachment,
 } from '../motion/game/gameSuperAgent';
+import { isExternalEmbedRemixBlocked } from '../motion/game/externalPlayableGames';
+import { reportGameCreate } from '../motion/game/gameTracking';
 import { gatewayRequest } from '../motion/gatewayClient';
 import { inspectBridgeAgent, notifyRuntimesChanged } from '../motion/useAgentRuntimes';
 import { notifyAgentsChanged } from '../motion/useLocalAgents';
+import { AgentLaunchDialog } from '../motion/AgentSettings';
 import { WorkspaceBack } from '../motion/WorkspaceBack';
 import { AgentModelPicker } from './AgentModelPicker';
-import { compactDirLabel, isInternalManagedStorageDir } from './ChangedFilesTree';
+import { PricingEntry } from '../motion/PricingEntry';
+import { HostAppHandoff } from './HostAppHandoff';
+import { hostAppLabel } from '../../../shared/host-default-agent';
+import { compactDirLabel, isInternalManagedStorageDir } from './changedFilePaths';
 import type { AccountHandoffResume } from './useAccountHandoff';
-import { ApprovalCard, ExecutionTimeline, type SuperAgentTurnFeedbackSubmit } from './ExecutionTimeline';
+import type { SuperAgentTurnFeedbackSubmit } from './ExecutionTimeline';
+import { preloadableLazyWithChunkReload } from '../utils/chunkReload';
+
+const LazyExecutionTimeline = preloadableLazyWithChunkReload(() =>
+  import('./ExecutionTimeline').then(module => ({ default: module.ExecutionTimeline })),
+);
+const LazyApprovalCard = preloadableLazyWithChunkReload(() =>
+  import('./ExecutionTimeline').then(module => ({ default: module.ApprovalCard })),
+);
+
+function SuspenseMountSignal({ onMount }: { onMount: () => void }) {
+  const onMountRef = useRef(onMount);
+  onMountRef.current = onMount;
+  useEffect(() => {
+    onMountRef.current();
+  }, []);
+  return null;
+}
 import {
   ResourceThumbImage,
   resourceIcon,
@@ -107,8 +132,35 @@ import {
   type MediaPromptExtra,
   type ModeComposerOptions,
 } from './ModeComposerControls';
-import { GamePublishThread } from './gamePublish/GamePublishThread';
-import { gamePublishActions, useGamePublishThread } from './gamePublish/gamePublishStore';
+import { CreationHome } from './CreationHome';
+
+const PRIMARY_PROJECT_ARTIFACT_KINDS = new Set<SuperAgentArtifact['kind']>([
+  'game-project',
+  'design-project',
+  'motion-project',
+]);
+
+/**
+ * Selects the primary deliverable for follow-up composer copy.
+ * Prioritizes primary project deliverables over supporting generated media,
+ * falling back to media/other deliverables when no primary project exists.
+ */
+export function selectPrimaryDeliverableArtifact(
+  artifacts: readonly SuperAgentArtifact[],
+): SuperAgentArtifact | undefined {
+  for (let i = artifacts.length - 1; i >= 0; i -= 1) {
+    if (PRIMARY_PROJECT_ARTIFACT_KINDS.has(artifacts[i].kind)) {
+      return artifacts[i];
+    }
+  }
+  for (let i = artifacts.length - 1; i >= 0; i -= 1) {
+    const kind = artifacts[i].kind;
+    if (kind !== 'workspace-file' && kind !== 'web' && kind !== 'model-catalog') {
+      return artifacts[i];
+    }
+  }
+  return undefined;
+}
 
 export function resolveCreationModeEntry(
   mode: SuperAgentCreationModeId | null,
@@ -149,42 +201,6 @@ export function resolveCreationModeEntry(
   }
   return { modeId: mode };
 }
-
-const PRIMARY_STARTERS: {
-  key?: string;
-  id: SuperAgentCreationModeId;
-  designModule?: SuperAgentDesignModuleId;
-  optionsPatch?: Partial<ModeComposerOptions>;
-  tone: 'coding' | 'agent' | 'image' | 'video' | 'audio';
-  icon: string;
-  title: string;
-  featured?: boolean;
-  badge?: string;
-}[] = [
-  { id: 'game', tone: 'agent', icon: 'gamepad-line', title: 'Build a game', featured: true, badge: 'New' },
-  { key: 'design', id: 'design', tone: 'image', icon: 'palette-line', title: 'Design Studio', badge: 'New' },
-  { key: 'motion-graphics', id: 'motion', optionsPatch: { motionEngine: 'motion' }, tone: 'video', icon: 'movie-line', title: 'Motion graphics' },
-  { key: 'video', id: 'motion', optionsPatch: { motionEngine: 'video-model' }, tone: 'video', icon: 'clapperboard-line', title: 'Make a video' },
-  { key: 'deck', id: 'design', designModule: 'deck', tone: 'audio', icon: 'slideshow-line', title: 'Create slides' },
-];
-
-const EXTRA_STARTERS: {
-  key: string;
-  id: SuperAgentCreationModeId;
-  designModule?: SuperAgentDesignModuleId;
-  optionsPatch?: Partial<ModeComposerOptions>;
-  tone: 'coding' | 'agent' | 'image' | 'video' | 'audio';
-  icon: string;
-  title: string;
-}[] = [
-  { key: 'research', id: 'research', tone: 'agent', icon: 'book-open-line', title: 'Research a topic' },
-  { key: 'visualization', id: 'visualization', tone: 'coding', icon: 'bar-chart-box-line', title: 'Visualization' },
-  { key: 'document', id: 'design', designModule: 'document', tone: 'image', icon: 'file-text-line', title: 'Document' },
-  { key: 'image', id: 'design', designModule: 'image', tone: 'image', icon: 'image-line', title: 'Generate image' },
-  { key: 'website', id: 'design', designModule: 'prototype', tone: 'image', icon: 'layout-line', title: 'Build a website' },
-  { key: 'audio', id: 'audio', tone: 'audio', icon: 'music-2-line', title: 'Create audio' },
-  { key: 'coding', id: 'coding', tone: 'coding', icon: 'code-s-slash-line', title: 'Coding' },
-];
 
 const COMPOSER_MODES = (['game', 'design', 'motion', 'research', 'visualization', 'audio', 'media', 'coding'] satisfies SuperAgentCreationModeId[])
   .map(findSuperAgentMode)
@@ -254,13 +270,49 @@ async function collectDroppedFiles(dataTransfer: DataTransfer | null): Promise<F
   return dataTransfer.files ? Array.from(dataTransfer.files).slice(0, 30) : [];
 }
 
+
+/** True when composer game parameters differ from a game's own genre, style, setting or layout. */
+function gameOptionsDifferFrom(
+  options: { gameGenre?: GameCard['genre'] | null; gameStyle?: GameCard['style'] | null; gameSetting?: GameCard['setting'] | null; gameOrientation?: GameCard['orientation'] | null },
+  game: GameCard,
+): boolean {
+  return Boolean(
+    (options.gameGenre && options.gameGenre !== game.genre)
+    || (options.gameStyle && options.gameStyle !== game.style)
+    || (options.gameSetting && options.gameSetting !== game.setting)
+    || (options.gameOrientation && options.gameOrientation !== (game.orientation ?? 'landscape')),
+  );
+}
+
+/**
+ * True when the selected Agent runtime/engine is ready enough to pre-scaffold a workspace project
+ * before starting Turn 1. When an engine is offline, uninstalled, or known signed-out, skip
+ * pre-scaffolding so Studio does not create zombie empty drafts or emit false game_create_result events.
+ */
+export function canPreScaffoldForEngine(input: {
+  runtimeOnline: boolean;
+  agents: readonly Pick<LocalAgent, 'id' | 'installed' | 'auth'>[];
+  engine: SuperAgentEngine;
+}): boolean {
+  if (!input.runtimeOnline) return false;
+  if (input.agents.length === 0) return true;
+  const selected = input.agents.find(item => item.id === input.engine);
+  if (!selected) return false;
+  if (!selected.installed) return false;
+  if (selected.auth === 'signed-out') return false;
+  return true;
+}
+
 export function ConversationStream({
+  catalogComposerRef,
   active = true,
   chat,
+  homeVisit = 0,
   conversations = [],
   activeArtifacts = [],
   requestedMode = null,
   requestedDesignModule = null,
+  browseGameTemplates = false,
   playingGameId = null,
   loading,
   loadFailed,
@@ -276,6 +328,8 @@ export function ConversationStream({
   agentsLoaded = true,
   runtimes,
   localDirectAvailable = true,
+  launchHostAgent = null,
+  onHostPromptCopied,
   selection,
   permissionMode,
   followUpBehavior = 'steer',
@@ -283,6 +337,10 @@ export function ConversationStream({
   onChangeRequestedMode,
   onPlayGame,
   onDeployGame,
+  onRemixGame,
+  latestRemixedGame = null,
+  onSurpriseMe,
+  onPreloadGameFeed,
   onRetryLoad,
   onOpenSidebar,
   onToggleViewer,
@@ -318,15 +376,19 @@ export function ConversationStream({
   onOpenRuntimeSettings,
   onOpenModelSettings,
   onOpenGameStudio,
+  onOpenModelHub,
   onOpenMcp,
   onError,
 }: {
   active?: boolean;
+  catalogComposerRef?: Ref<(conversationId: string, prompt: string) => void>;
   chat: SuperAgentChat | null;
   conversations?: SuperAgentChatSummary[];
   activeArtifacts?: SuperAgentArtifact[];
   requestedMode?: SuperAgentCreationModeId | null;
+  homeVisit?: number;
   requestedDesignModule?: SuperAgentDesignModuleId | null;
+  browseGameTemplates?: boolean;
   playingGameId?: string | null;
   loading: boolean;
   loadFailed: boolean;
@@ -349,6 +411,9 @@ export function ConversationStream({
   agentsLoaded?: boolean;
   runtimes?: AgentRuntimeInfo[];
   localDirectAvailable?: boolean;
+  /** The app (host_agent bucket) whose MCP call opened this page, when known. */
+  launchHostAgent?: string | null;
+  onHostPromptCopied?: (copied: boolean) => void;
   selection: AgentSelection;
   permissionMode: SuperAgentPermissionMode;
   followUpBehavior?: SuperAgentFollowUpMode;
@@ -356,6 +421,10 @@ export function ConversationStream({
   onChangeRequestedMode?: (mode: SuperAgentCreationModeId | null) => void;
   onPlayGame?: (game: GameCard) => void;
   onDeployGame?: (game: GameCard) => void;
+  onRemixGame?: (game: GameCard) => void | Promise<GameCard | null | void>;
+  latestRemixedGame?: GameCard | null;
+  onSurpriseMe?: () => void;
+  onPreloadGameFeed?: () => void;
   onRetryLoad: () => void;
   onOpenSidebar: () => void;
   onToggleViewer: () => void;
@@ -373,6 +442,8 @@ export function ConversationStream({
       overrideAttachments?: SuperAgentResourceAttachment[];
       initialArtifact?: Partial<SuperAgentArtifact>;
       followUpBehavior?: SuperAgentFollowUpMode;
+      keepDraftAttachments?: boolean;
+      engine?: SuperAgentEngine;
     },
   ) => Promise<boolean>;
   onUpdateQueued?: (
@@ -414,12 +485,11 @@ export function ConversationStream({
   onOpenRuntimeSettings?: () => void;
   onOpenModelSettings?: () => void;
   onOpenGameStudio?: () => void;
+  onOpenModelHub?: (id: string) => void;
   onOpenMcp: () => void;
   onError: (message: string) => void;
 }) {
   const { t, locale } = useI18n();
-  // Publish activity counts as conversation: show it instead of the welcome page.
-  const publishEntries = useGamePublishThread(chat?.id);
   const [text, setText] = useState('');
   const [segments, setSegments] = useState<SuperAgentPromptSegment[]>([]);
   const [inlineMentions, setInlineMentions] = useState<SuperAgentResourceAttachment[]>([]);
@@ -440,8 +510,8 @@ export function ConversationStream({
   attachmentsRef.current = attachments;
   const prevInlineKeysRef = useRef<Set<string>>(new Set());
   const prevChatIdRef = useRef<string | undefined>(chat?.id);
-  const [moreStartersOpen, setMoreStartersOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [headerModelMenuOpen, setHeaderModelMenuOpen] = useState(false);
   const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
   const [browsingEngine, setBrowsingEngine] = useState<SuperAgentEngine>(selection.engine);
   const [inspectingEngine, setInspectingEngine] = useState<SuperAgentEngine | null>(null);
@@ -449,6 +519,7 @@ export function ConversationStream({
   const initialResolvedMode = resolveCreationModeEntry(requestedMode, requestedDesignModule);
   const [activeModeId, setActiveModeId] = useState<SuperAgentCreationModeId | null>(() => initialResolvedMode.modeId);
   const previousRequestedMode = useRef(requestedMode);
+  const previousHomeVisit = useRef(homeVisit);
   const [modeOptions, setModeOptions] = useState<ModeComposerOptions>(() => ({
     ...DEFAULT_MODE_COMPOSER_OPTIONS,
     ...initialResolvedMode.optionsPatch,
@@ -486,6 +557,7 @@ export function ConversationStream({
   const layoutBeforeAdRef = useRef<ModeComposerOptions['gameOrientation'] | undefined>(undefined);
   const gameExampleDraftRef = useRef<string | null>(null);
   const [templateRevision, setTemplateRevision] = useState(0);
+  const [autoSendPromptTick, setAutoSendPromptTick] = useState(0);
   const updateModeOptions = useCallback((patch: Partial<ModeComposerOptions>) => {
     const current = modeOptionsRef.current;
     if (patch.gamePlayableAd === true) {
@@ -546,11 +618,11 @@ export function ConversationStream({
     composerRef.current?.setPlainText(draftSeed.text);
     pendingHiddenInstructionsRef.current = draftSeed.hiddenInstructions?.trim() || undefined;
     pendingContextTagsRef.current = draftSeed.contextTags?.length ? draftSeed.contextTags : undefined;
+    setModeOptions(prev => (prev.gameTemplate ? { ...prev, gameTemplate: null } : prev));
     if (draftSeed.mode && !chat?.messages.length) {
       enterMode(draftSeed.mode, draftSeed.designModule);
     } else if (!draftSeed.mode) {
       setActiveModeId(null);
-      setModeOptions(prev => (prev.gameTemplate ? { ...prev, gameTemplate: null } : prev));
     }
     requestAnimationFrame(() => composerRef.current?.focus());
   }, [draftSeed, chat?.messages.length, enterMode]);
@@ -558,7 +630,6 @@ export function ConversationStream({
   useEffect(() => {
     if (!active) {
       setMentionMenuOpen(false);
-      setMoreStartersOpen(false);
       setModelMenuOpen(false);
       setApprovalMenuOpen(false);
       setPreviewingChipKey(null);
@@ -640,10 +711,52 @@ export function ConversationStream({
     [effectiveAgents, runtimeOnline],
   );
   const activeAgent = effectiveAgents.find(item => item.id === selection.engine) ?? effectiveAgents[0];
+  // Sign-in failure recovery: name the Agent, show its terminal sign-in command, offer ready alternatives.
+  const failedAuthEngine = chat?.state === 'failed' && chat.errorCode === 'AUTH_ERROR' ? chat.engine : undefined;
+  const failedAuthAgent = failedAuthEngine ? effectiveAgents.find(item => item.id === failedAuthEngine) : undefined;
+  const authRecovery = useMemo(() => {
+    if (!failedAuthEngine) return undefined;
+    const localAgent = failedAuthAgent as LocalAgent | undefined;
+    const localDirect = !activeRuntime || activeRuntime.kind === 'local-direct';
+    return {
+      agentLabel: failedAuthAgent?.label ?? failedAuthEngine,
+      ...(localDirect && localAgent?.bin && localAgent.loginArgs?.length
+        ? { loginCommand: [localAgent.bin, ...localAgent.loginArgs].join(' ') }
+        : {}),
+      ...(localAgent?.loginHint ? { loginHint: localAgent.loginHint } : {}),
+      alternatives: runnableEngines
+        .filter(item => item.id !== failedAuthEngine)
+        .map(item => ({ id: item.id, label: item.label })),
+    };
+  }, [activeRuntime, failedAuthAgent, failedAuthEngine, runnableEngines]);
+  const signInTarget = failedAuthAgent && (!activeRuntime || activeRuntime.kind === 'local-direct') && (failedAuthAgent as LocalAgent).bin
+    ? failedAuthAgent as LocalAgent
+    : undefined;
+  const [signInAgentId, setSignInAgentId] = useState<string | null>(null);
+  const signInDialogAgent = signInAgentId ? effectiveAgents.find(item => item.id === signInAgentId) as LocalAgent | undefined : undefined;
+  /** Re-run the failed request (same text and attachments), optionally on another Agent. */
+  const resendFailedTurn = useCallback(async (engine?: SuperAgentEngine) => {
+    const lastUser = chat ? [...chat.messages].reverse().find(message => message.role === 'user') : undefined;
+    if (!lastUser?.text.trim()) return false;
+    return onSend(lastUser.text, {
+      ...(lastUser.segments?.length ? { segments: lastUser.segments } : {}),
+      ...(lastUser.contextTags?.length ? { contextTags: lastUser.contextTags } : {}),
+      ...(lastUser.hiddenInstructions?.trim() ? { hiddenInstructions: lastUser.hiddenInstructions } : {}),
+      ...(lastUser.mode ? { mode: lastUser.mode } : {}),
+      overrideAttachments: lastUser.attachments ?? [],
+      keepDraftAttachments: true,
+      ...(engine ? { engine } : {}),
+    });
+  }, [chat, onSend]);
   const [queueCollapsed, setQueueCollapsed] = useState(false);
   const [editingQueuedId, setEditingQueuedId] = useState<string | null>(null);
   const pendingApprovals = chat?.approvals ?? [];
   const hasPendingApproval = pendingApprovals.length > 0;
+  useImperativeHandle(catalogComposerRef, () => (conversationId, prompt) => {
+    if (chat?.id !== conversationId || loading || hasPendingApproval) return;
+    focusModeComposer();
+    composerRef.current?.appendPrompt(prompt);
+  }, [chat?.id, loading, hasPendingApproval, focusModeComposer]);
   const approvalKey = pendingApprovals.map(item => item.id).join(',');
   const busy = chat?.state === 'running' || chat?.state === 'waiting';
   const isRunning = chat?.state === 'running' && !hasPendingApproval;
@@ -670,10 +783,24 @@ export function ConversationStream({
         multiplayer: false,
       })
     : '';
-  const hasGameStudioBrief = activeMode?.id === 'game' && !hasAttachedGameProject && Boolean(modeOptions.gameTemplate || gameBrief);
+  // Picking a template or new parameters after a one-click copy starts a fresh remix, so it is sendable without text.
+  const copyReplacedByOptions = Boolean(
+    latestRemixedGame
+    && attachments.some(att => att.kind === 'game-project' && att.id === latestRemixedGame.id)
+    && (modeOptions.gameTemplate || gameOptionsDifferFrom(modeOptions, latestRemixedGame)),
+  );
+  const hasGameStudioBrief = activeMode?.id === 'game' && (!hasAttachedGameProject || copyReplacedByOptions) && Boolean(modeOptions.gameTemplate || gameBrief);
   const hasInlineMentions = inlineMentions.length > 0;
+  // Local machine only: a Bridge or hosted runtime is not fixed by going back to the launching app.
+  // The copied prompt asks for a game, so other creation modes keep the plain setup notice.
+  const showHostHandoff = Boolean(hostAppLabel(launchHostAgent))
+    && (activeMode ? activeMode.id === 'game' : !chat?.messages.length || chat.intent === 'game')
+    && localDirectAvailable && (!activeRuntime || activeRuntime.kind === 'local-direct');
   const hasDraft = Boolean(text.trim()) || hasInlineMentions || hasBrowserAnnotation || hasGameStudioBrief;
   const canSubmit = hasDraft && !sending && !scaffoldingGame && !hasPendingApproval && !loading && (Boolean(editingQueuedId) || runnableEngines.length > 0);
+
+  // Coding turns run without OpenMotion media tools on every engine, so the media hint does not apply.
+  const codingConversation = activeMode?.id === 'coding' || chat?.intent === 'coding';
 
   const engineChoices = useMemo(() => {
     if (activeRuntime?.kind === 'remote-service') {
@@ -736,7 +863,7 @@ export function ConversationStream({
   }, [active, activeRuntime?.id, activeRuntime?.kind, activeRuntime?.status, engineChoices]);
 
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !headerModelMenuOpen) return;
     if (activeRuntime?.kind === 'remote-service') return;
     if (activeRuntime?.kind === 'local-bridge' && activeRuntime.status !== 'online') return;
     const target = browsingChoice?.agent;
@@ -758,16 +885,22 @@ export function ConversationStream({
     return () => {
       cancelled = true;
     };
-  }, [modelMenuOpen, activeRuntime?.id, activeRuntime?.kind, activeRuntime?.status, browsingChoice?.id, browsingChoice?.agent]);
+  }, [modelMenuOpen, headerModelMenuOpen, activeRuntime?.id, activeRuntime?.kind, activeRuntime?.status, browsingChoice?.id, browsingChoice?.agent]);
 
   useEffect(() => {
-    if (requestedMode && !chat?.messages.length) {
+    if (!active) return;
+    if (homeVisit !== previousHomeVisit.current) {
+      // Top-nav Super Agent visits reset in-component mode/template state to the requested route mode (defaulting to game).
+      setModeOptions(prev => (prev.gameTemplate ? { ...prev, gameTemplate: null } : prev));
+      enterMode(requestedMode ?? 'game', requestedDesignModule);
+    } else if (requestedMode && !chat?.messages.length) {
       enterMode(requestedMode, requestedDesignModule);
     } else if (!requestedMode && previousRequestedMode.current && !chat?.id && !draftSeed?.mode) {
       setActiveModeId(null);
     }
+    previousHomeVisit.current = homeVisit;
     previousRequestedMode.current = requestedMode;
-  }, [requestedMode, requestedDesignModule, chat?.id, chat?.messages.length, draftSeed?.mode, enterMode]);
+  }, [active, homeVisit, requestedMode, requestedDesignModule, chat?.id, chat?.messages.length, draftSeed?.mode, enterMode]);
 
   useEffect(() => {
     const prevId = prevChatIdRef.current;
@@ -884,12 +1017,31 @@ export function ConversationStream({
     return true;
   };
 
-  useEffect(() => {
-    const hasTimeline = Boolean(chat?.messages.length || chat?.approvals.length);
-    if (hasTimeline && followRef.current && listRef.current) {
+  const scrollTimelineToBottom = useCallback(() => {
+    if (followRef.current && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [chat?.updatedAt, chat?.messages.length, chat?.approvals.length]);
+  }, []);
+
+  const scrollApprovalToBottom = useCallback(() => {
+    followRef.current = true;
+    window.requestAnimationFrame(() => {
+      if (listRef.current) {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (chat?.id || loading || pendingSubmission || hasPendingApproval) {
+      void LazyExecutionTimeline.preload().catch(() => {});
+    }
+  }, [chat?.id, loading, pendingSubmission, hasPendingApproval]);
+
+  useEffect(() => {
+    const hasTimeline = Boolean(chat?.messages.length || chat?.approvals.length);
+    if (hasTimeline) scrollTimelineToBottom();
+  }, [chat?.updatedAt, chat?.messages.length, chat?.approvals.length, scrollTimelineToBottom]);
 
   useEffect(() => {
     if (!approvalKey) return;
@@ -926,6 +1078,11 @@ export function ConversationStream({
     const seq = ++sampleAttachSeqRef.current;
     if (meta?.optionsPatch) {
       updateModeOptions(meta.optionsPatch);
+    }
+    if (meta?.clearGameAttachments && attachmentsRef.current.some(att => att.kind === 'game-project')) {
+      const next = attachmentsRef.current.filter(att => att.kind !== 'game-project');
+      attachmentsRef.current = next;
+      onAttachmentsChange(next);
     }
     const prevAutoKey = autoSampleKeyRef.current;
     const ref = meta?.referenceImage ?? null;
@@ -1122,7 +1279,7 @@ export function ConversationStream({
           mergedAttachments.push(m);
         }
       }
-      const cappedAttachments = mergedAttachments.slice(0, 30);
+      let cappedAttachments = mergedAttachments.slice(0, 30);
       const draftSnapshot = {
         text: snap.text || text,
         segments: snap.segments,
@@ -1134,10 +1291,148 @@ export function ConversationStream({
         gameTemplate: activeModeOptions.gameTemplate ?? null,
       };
 
-      if (!editingQueuedId && activeMode?.id === 'game' && !chat?.messages.length && !cappedAttachments.some(att => att.kind === 'game-project')) {
-        const selectedTemplate = activeModeOptions.gameTemplate?.multiplayer ? null : activeModeOptions.gameTemplate;
+      // A one-click remix copy is attached to the composer: the next prompt edits that playable copy in place
+      // instead of scaffolding a new game, and the copy stays open in the preview while the Agent works.
+      const attachedCopy = !editingQueuedId && activeMode?.id === 'game' && latestRemixedGame && !latestRemixedGame.multiplayer
+        && cappedAttachments.some(att => att.kind === 'game-project' && att.id === latestRemixedGame.id)
+        ? latestRemixedGame
+        : null;
+      // A newly picked template, or genre/style/setting/layout changes that only a fresh copy can persist,
+      // replace the attached copy: those sends take the parameterized template remix path below, which only
+      // runs for a new chat. In a chat that already has messages the copy stays attached: parameter changes
+      // are forwarded to the in-place edit, and a newly picked template keeps the ordinary send path.
+      const engineReadyForScaffold = canPreScaffoldForEngine({
+        runtimeOnline,
+        agents: effectiveAgents,
+        engine: selection.engine,
+      });
+      const canScaffoldGame = !editingQueuedId && activeMode?.id === 'game' && !chat?.messages.length;
+      const copyParamsDiffer = Boolean(attachedCopy && gameOptionsDifferFrom(activeModeOptions, attachedCopy));
+      const copyPlan = planRemixCopySend({
+        hasCopy: Boolean(attachedCopy),
+        canScaffold: canScaffoldGame,
+        templatePicked: Boolean(activeModeOptions.gameTemplate),
+        paramsDiffer: copyParamsDiffer,
+      });
+      const copyNeedsFreshRemix = copyPlan === 'fresh-remix';
+      const remixCopy = copyPlan === 'edit-copy' ? attachedCopy : null;
+      const copyTemplate: GameCard | null = attachedCopy && copyNeedsFreshRemix && !activeModeOptions.gameTemplate && attachedCopy.remixOf
+        ? { ...attachedCopy, id: attachedCopy.remixOf, source: 'template', status: 'published', remixOf: null }
+        : null;
+      if (attachedCopy && copyNeedsFreshRemix) {
+        cappedAttachments = cappedAttachments.filter(att => !(att.kind === 'game-project' && att.id === attachedCopy.id));
+      }
+      if (remixCopy) {
+        let instruction = '';
+        try {
+          instruction = (await gameApi.handoff(remixCopy.id)).agentInstruction;
+          rememberInstruction(remixCopy.id, instruction);
+        } catch {
+          // Offline handoff lookups fall back to a plain in-place edit; the attachment still names the copy.
+        }
+        const trimmedInput = snapText.trim();
+        const hasCustomInputText = Boolean(trimmedInput) && !matchesDefaultGameDescription(remixCopy, trimmedInput);
+        const displayTitle = localizedGameTitle(remixCopy, locale);
+        // Parameter changes picked in a chat that already has messages cannot re-copy the template,
+        // so they are forwarded to the in-place edit as requested modifications.
+        const copyOverrideParts = copyParamsDiffer
+          ? [
+              activeModeOptions.gameGenre && activeModeOptions.gameGenre !== remixCopy.genre
+                ? `Genre: ${genreLabels[activeModeOptions.gameGenre]}`
+                : '',
+              activeModeOptions.gameStyle && activeModeOptions.gameStyle !== remixCopy.style
+                ? `Style: ${styleLabels[activeModeOptions.gameStyle]}`
+                : '',
+              activeModeOptions.gameSetting && activeModeOptions.gameSetting !== remixCopy.setting
+                ? `Setting: ${settingLabels[activeModeOptions.gameSetting]}`
+                : '',
+              activeModeOptions.gameOrientation && activeModeOptions.gameOrientation !== (remixCopy.orientation ?? 'landscape')
+                ? `Layout: ${activeModeOptions.gameOrientation === 'portrait' ? 'Portrait (9:16)' : 'Landscape (16:9)'}`
+                : '',
+            ].filter(Boolean)
+          : [];
+        const copyForInstructions: GameCard = copyOverrideParts.length > 0
+          ? {
+              ...remixCopy,
+              genre: activeModeOptions.gameGenre ?? remixCopy.genre,
+              style: activeModeOptions.gameStyle ?? remixCopy.style,
+              setting: activeModeOptions.gameSetting ?? remixCopy.setting,
+              orientation: activeModeOptions.gameOrientation ?? remixCopy.orientation,
+            }
+          : remixCopy;
+        const builtInCopy = Boolean(instruction) && isBuiltInTemplateCopyInstruction(instruction, remixCopy.id);
+        const overrideNotes = copyOverrideParts.length > 0 && !builtInCopy
+          ? `Requested parameter changes for this copy: ${copyOverrideParts.join(', ')}.`
+          : undefined;
+        const hiddenInstructions = instruction
+          ? buildGameHiddenInstructions(
+              copyForInstructions,
+              instruction,
+              overrideNotes,
+              builtInCopy
+                ? {
+                    builtInTemplateRemix: true,
+                    hasUserPromptText: hasCustomInputText,
+                    parameterOverrides: copyOverrideParts,
+                    hasExtraAttachments: cappedAttachments.length > 1,
+                    locale,
+                  }
+                : undefined,
+            )
+          : undefined;
+        const effectiveFollowUp = isRunning ? (overrideBehavior ?? followUpBehavior) : undefined;
+        clearComposerAfterSubmit({ clearAttachments: true, resetMode: true });
+        followRef.current = true;
+        const ok = await onSend(trimmedInput || buildGameUserPrompt(remixCopy, locale), {
+          ...(outgoingSegments ? { segments: outgoingSegments } : {}),
+          ...(hiddenInstructions ? { hiddenInstructions } : {}),
+          contextTags: buildGameContextTags(copyForInstructions, t),
+          mode: 'game',
+          overrideAttachments: cappedAttachments,
+          ...(effectiveFollowUp ? { followUpBehavior: effectiveFollowUp } : {}),
+          initialArtifact: toGameArtifact(remixCopy, displayTitle),
+        });
+        if (!ok) restoreComposerDraft(draftSnapshot);
+        return;
+      }
+
+      // Other attached games stay as references when a replaced copy is remixed again from its template.
+      const freshRemixOfCopy = Boolean(attachedCopy && copyNeedsFreshRemix);
+      const pickedGameTemplate = activeModeOptions.gameTemplate ?? copyTemplate;
+      const selectedGameTemplate = pickedGameTemplate && !pickedGameTemplate.multiplayer && !isExternalEmbedRemixBlocked(pickedGameTemplate.id)
+        ? pickedGameTemplate
+        : null;
+      // Built-in template remixes materialize a playable copy (not an empty starter draft) that must survive
+      // sign-in recovery; gate only blank-brief / external-community draft scaffolds on engine readiness.
+      const isLocalTemplateRemix = Boolean(selectedGameTemplate && !selectedGameTemplate.external);
+      if (
+        canScaffoldGame
+        && (engineReadyForScaffold || isLocalTemplateRemix)
+        && (freshRemixOfCopy || !cappedAttachments.some(att => att.kind === 'game-project'))
+      ) {
+        const selectedTemplate = selectedGameTemplate;
         setScaffoldingGame(true);
         let gameScaffoldSent = false;
+        let createdGameId: string | null = null;
+        let deleteDraftOnSendFailure = false;
+        const trackedCreate = {
+          ...(selectedTemplate ? { source: selectedTemplate } : {}),
+          brief: {
+            genre: activeModeOptions.gameGenre ?? selectedTemplate?.genre ?? null,
+            style: activeModeOptions.gameStyle ?? selectedTemplate?.style ?? null,
+            setting: activeModeOptions.gameSetting ?? selectedTemplate?.setting ?? null,
+            orientation: (
+              activeModeOptions.gameOrientation
+              ?? (selectedTemplate?.external
+                ? (isPlayableAd(activeModeOptions) ? 'portrait' : selectedTemplate.orientation ?? 'landscape')
+                : effectiveGameOrientation(activeModeOptions) ?? selectedTemplate?.orientation ?? 'landscape')
+            ) as 'landscape' | 'portrait',
+            multiplayer: false,
+            playableAd: isPlayableAd(activeModeOptions),
+            hasPrompt: Boolean(snapText.trim()),
+          },
+        };
+        const createRoute = selectedTemplate ? 'remix' as const : 'brief' as const;
         try {
           const localRemixOverrides = selectedTemplate && !selectedTemplate.external
             ? {
@@ -1157,8 +1452,11 @@ export function ConversationStream({
                       style: activeModeOptions.gameStyle ?? selectedTemplate.style,
                       setting: activeModeOptions.gameSetting ?? selectedTemplate.setting,
                       multiplayer: false,
-                      orientation: activeModeOptions.gameOrientation ?? selectedTemplate.orientation ?? 'landscape',
-                      playableAd: isPlayableAd(activeModeOptions) || (activeModeOptions.gameOrientation === null && Boolean(selectedTemplate.playableAd)),
+                      // The Game Studio switch decides the format: money-making builds a portrait playable ad
+                      // even from a landscape community template; the viral-game mode keeps the template's layout.
+                      orientation: activeModeOptions.gameOrientation
+                        ?? (isPlayableAd(activeModeOptions) ? 'portrait' : selectedTemplate.orientation ?? 'landscape'),
+                      playableAd: isPlayableAd(activeModeOptions),
                     }
                   : {
                       prompt: snapText.trim() || gameBrief,
@@ -1170,6 +1468,7 @@ export function ConversationStream({
                       playableAd: isPlayableAd(activeModeOptions),
                     },
               );
+          createdGameId = created.game.id;
           rememberInstruction(created.game.id, created.agentInstruction);
           const displayTitle = localizedGameTitle(created.game, locale);
           const ready = created.game.status === 'ready' || created.game.status === 'published';
@@ -1240,6 +1539,7 @@ export function ConversationStream({
               : []),
           ];
           const nextAttachments = [...cappedAttachments, toGameResourceAttachment(effectiveGameForInstructions, displayTitle)];
+          deleteDraftOnSendFailure = !ready && !isBuiltInTemplateRemix;
           clearComposerAfterSubmit({ clearAttachments: true, resetMode: true });
           followRef.current = true;
           gameScaffoldSent = true;
@@ -1249,17 +1549,23 @@ export function ConversationStream({
             contextTags,
             mode: 'game',
             overrideAttachments: nextAttachments,
-            ...(ready ? { initialArtifact: toGameArtifact(effectiveGameForInstructions, displayTitle) } : {}),
+            // A built-in template copy is playable before the Agent starts editing it, so open it right away.
+            ...(ready || isBuiltInTemplateRemix ? { initialArtifact: toGameArtifact(effectiveGameForInstructions, displayTitle) } : {}),
           });
-          if (!ok) {
+          if (ok) {
+            reportGameCreate(createRoute, { game: created.game, handoff: 'super_agent' }, trackedCreate);
+          } else {
             restoreComposerDraft(draftSnapshot);
+            if (deleteDraftOnSendFailure) void gameApi.delete(created.game.id).catch(() => {});
           }
           return;
-        } catch {
+        } catch (error) {
           if (gameScaffoldSent) {
             restoreComposerDraft(draftSnapshot);
+            if (createdGameId && deleteDraftOnSendFailure) void gameApi.delete(createdGameId).catch(() => {});
             return;
           }
+          reportGameCreate(createRoute, { error: error instanceof TypeError ? 'service_unavailable' : 'rejected' }, trackedCreate);
           // Fall back to prompt prefix when offline or local game service is unavailable.
         } finally {
           setScaffoldingGame(false);
@@ -1316,6 +1622,7 @@ export function ConversationStream({
       if (
         !editingQueuedId
         && !chat?.messages.length
+        && engineReadyForScaffold
         && scaffoldDesignScenario
         && !cappedAttachments.some(att => att.kind === 'design-project')
       ) {
@@ -1484,6 +1791,15 @@ export function ConversationStream({
     }
   };
 
+  const handleSubmitRef = useRef<() => Promise<void>>(async () => {});
+  handleSubmitRef.current = () => handleSubmit();
+  useEffect(() => {
+    if (!autoSendPromptTick) return;
+    setAutoSendPromptTick(0);
+    if (!canSubmit || submittingRef.current) return;
+    void handleSubmitRef.current();
+  }, [autoSendPromptTick, canSubmit]);
+
   const handleFilesUpload = async (input: File[] | FileList | null) => {
     const fileList = input ? Array.from(input).slice(0, 30) : [];
     if (!fileList.length || uploading) return;
@@ -1517,7 +1833,8 @@ export function ConversationStream({
   };
 
   const hasModeLanding = Boolean(activeMode && !chat?.messages.length && !pendingSubmission && !loading && !loadFailed);
-  const hasGameLanding = activeMode?.id === 'game' && hasModeLanding && publishEntries.length === 0;
+  const hasGameLanding = activeMode?.id === 'game' && hasModeLanding;
+  const hideGameLandingHeader = hasGameLanding && sidebarOpen && !chat && !viewerOpen;
   const changeLandingOptions = (patch: Partial<ModeComposerOptions>) => {
     const hasRemix = Boolean(modeOptionsRef.current.gameTemplate);
     updateModeOptions(patch);
@@ -1559,6 +1876,35 @@ export function ConversationStream({
   );
   const artifactCount = chat?.artifacts.length ?? 0;
 
+
+  const gameHeroOnScreen = activeMode?.id === 'game' && !chat?.messages.length && !pendingSubmission;
+  // Inside a Game Studio conversation the composer stays plain (attach, agent, send): the game's options
+  // were picked on the landing page and still travel with each message.
+  const gameConversation = activeMode?.id === 'game' && !gameHeroOnScreen;
+  const modeTopBar = activeMode ? (
+      <ModeComposerTopBar
+        active={active}
+        modeId={activeMode.id}
+        options={modeOptions}
+        attachments={attachments}
+        disabled={sending || hasPendingApproval}
+        // The Game Studio hero owns the money-making game switch while it is on screen.
+        showPlayableAdSwitch={!gameHeroOnScreen}
+        onChange={changeLandingOptions}
+        onCatalogChange={handleCatalogChange}
+        onOpenResourcePicker={category => {
+          setMentionCategory(mapResourceTabToMentionCategory(category));
+          setMentionMenuSource('plus');
+          setMentionQuery('');
+          setMentionMenuOpen(true);
+        }}
+        onOpenModelSettings={() => {
+          if (onOpenModelSettings) onOpenModelSettings();
+          else onOpenAgentSettings();
+        }}
+      />
+  ) : null;
+
   return (
     <section
       className="om-sa-stream"
@@ -1590,10 +1936,7 @@ export function ConversationStream({
         </div>
       )}
 
-      <header
-        className="om-sa-stream-head"
-        data-compact-landing={(!chat && activeMode?.id === 'game' && !pendingSubmission && !loading && !loadFailed) || undefined}
-      >
+      {!hideGameLandingHeader && <header className="om-sa-stream-head">
         <div className="om-sa-stream-head-left">
           {onBack && <WorkspaceBack inline fallback={onBack} />}
           {!sidebarOpen && (
@@ -1607,6 +1950,27 @@ export function ConversationStream({
               />
             </Tooltip>
           )}
+          <AgentModelPicker
+            open={headerModelMenuOpen}
+            onOpenChange={setHeaderModelMenuOpen}
+            side="bottom"
+            disabled={busy || sending}
+            selection={selection}
+            activeAgent={activeAgent}
+            activeRuntime={activeRuntime}
+            runtimes={runtimes}
+            runtimeOnline={runtimeOnline}
+            engineChoices={engineChoices}
+            noRunnableAgent={agentsLoaded && runnableEngines.length === 0}
+            browsingEngine={browsingEngine}
+            inspectingEngine={inspectingEngine}
+            onBrowseEngine={setBrowsingEngine}
+            onChangeSelection={onChangeSelection}
+            onOpenRuntimeSettings={onOpenRuntimeSettings}
+            onOpenAgentSettings={onOpenAgentSettings}
+            mediaToolsExpected={!codingConversation}
+          />
+          {chat && <span className="om-app-agent-header-sep" aria-hidden="true" />}
           {chat && renaming ? (
             <form
               className="om-sa-head-rename"
@@ -1649,14 +2013,12 @@ export function ConversationStream({
                 }}
               />
             </form>
-          ) : (chat || activeMode?.id !== 'game' || Boolean(pendingSubmission) || loading || loadFailed) ? (
+          ) : chat ? (
             <Button
               variant="plain"
               type="button"
               className="om-sa-stream-title"
-              disabled={!chat}
               onClick={() => {
-                if (!chat) return;
                 setDraftTitle(chat.title);
                 setRenaming(true);
               }}
@@ -1669,8 +2031,8 @@ export function ConversationStream({
               >
                 <RemixIcon name={headerIntentMeta.icon} size={15} />
               </span>
-              <span>{chat ? chat.title : t('New conversation')}</span>
-              {chat && <RemixIcon name="edit-line" size={12} />}
+              <span>{chat.title}</span>
+              <RemixIcon name="edit-line" size={12} />
             </Button>
           ) : null}
           {chat && !renaming && chat.projectDir && !isInternalManagedStorageDir(chat.projectDir) && (
@@ -1711,6 +2073,7 @@ export function ConversationStream({
         </div>
 
         <div className="om-sa-stream-head-actions">
+          <PricingEntry trackingPage="creative_studio" layout="sidebar" />
           <Tooltip label={artifactCount > 0 ? `${t('Artifact Viewer')} (${artifactCount})` : t('Artifact Viewer')}>
             <IconButton
               variant="plain"
@@ -1723,7 +2086,7 @@ export function ConversationStream({
             />
           </Tooltip>
         </div>
-      </header>
+      </header>}
 
       <div
         ref={listRef}
@@ -1800,10 +2163,11 @@ export function ConversationStream({
           })();
           return (
           <div key={displayChat?.id ?? (activeMode?.id ?? 'welcome')} className="om-sa-stream-transition">
-            {!displayChat?.messages.length && !publishEntries.length ? (
+            {!displayChat?.messages.length ? (
               activeMode ? (
             <ModeResourceShowcase
               active={active}
+              browseGameTemplates={browseGameTemplates}
               mode={activeMode}
               attachments={attachments}
               modeOptions={modeOptions}
@@ -1812,6 +2176,10 @@ export function ConversationStream({
               onToggleAttachment={toggleResourceAttachment}
               onPlayGame={onPlayGame}
               onDeployGame={onDeployGame}
+              onRemixGame={onRemixGame}
+              latestRemixedGame={latestRemixedGame}
+              onSurpriseMe={onSurpriseMe}
+              onPreloadGameFeed={onPreloadGameFeed}
               composer={activeMode.id === 'coding'
                 ? <div className="om-sa-composer-placement" ref={mountComposer} />
                 : <DockableModeComposer ref={dockRef} scrollRef={listRef} mountEditor={mountComposer}
@@ -1821,10 +2189,14 @@ export function ConversationStream({
               onApplyTemplate={() => setTemplateRevision(value => value + 1)}
               onFocusComposer={focusModeComposer}
               onPickPrompt={(prompt, meta) => {
+                if (sending || scaffoldingGame || submittingRef.current) return;
                 setText(prompt);
                 composerRef.current?.setPlainText(prompt);
                 focusModeComposer();
                 applyPickedPromptMeta(meta);
+                if (meta?.autoSend && !busy) {
+                  setAutoSendPromptTick(value => value + 1);
+                }
               }}
               onOpenAllResources={category => {
                 focusModeComposer();
@@ -1834,125 +2206,70 @@ export function ConversationStream({
                 setMentionMenuOpen(true);
               }}
               onOpenGameStudio={onOpenGameStudio}
+              onOpenModelHub={onOpenModelHub}
               onClose={exitActiveMode}
             />
           ) : (
-          <div className="om-sa-home">
-            <div className="om-sa-home-hero">
-              <h2>{t('What can I create for you?')}</h2>
-            </div>
-
-            <div className="om-sa-starter-grid">
-              {PRIMARY_STARTERS.map(card => (
-                <Button
-                  key={card.key ?? card.id}
-                  variant="plain"
-                  type="button"
-                  className="om-sa-starter-card"
-                  data-tone={card.tone}
-                  onClick={() => {
-                    enterMode(card.id, card.designModule, card.optionsPatch);
-                    composerRef.current?.focus();
-                  }}
-                >
-                  <span className="om-sa-starter-head">
-                    <span className="om-sa-starter-icon" data-tone={card.tone} aria-hidden="true">
-                      <RemixIcon name={card.icon} size={20} />
-                    </span>
-                    {card.badge && (
-                      <span className="om-badge" data-nav-badge={card.badge} lang="en">{card.badge}</span>
-                    )}
-                  </span>
-                  <strong>{t(card.title)}</strong>
-                </Button>
-              ))}
-
-              <Popover
-                open={moreStartersOpen}
-                onOpenChange={setMoreStartersOpen}
-                side="bottom"
-                align="end"
-                initialFocus={false}
-                aria-label={t('Explore more')}
-                className="om-agent-settings-popover om-sa-more-popover"
-                trigger={
-                  <Button
-                    variant="plain"
-                    type="button"
-                    className="om-sa-starter-card om-sa-starter-card-more"
-                    data-active={moreStartersOpen || undefined}
-                  >
-                    <span className="om-sa-starter-icon" aria-hidden="true">
-                      <RemixIcon name="more-fill" size={20} />
-                    </span>
-                    <strong>{t('Explore more')}</strong>
-                  </Button>
-                }
-              >
-                <div className="om-sa-more-menu">
-                  {EXTRA_STARTERS.map(card => (
-                    <Button
-                      key={card.key}
-                      variant="plain"
-                      type="button"
-                      className="om-sa-more-item"
-                      onClick={() => {
-                        setMoreStartersOpen(false);
-                        enterMode(card.id, card.designModule, card.optionsPatch);
-                        composerRef.current?.focus();
-                      }}
-                    >
-                      <span className="om-sa-starter-icon" data-tone={card.tone} aria-hidden="true">
-                        <RemixIcon name={card.icon} size={16} />
-                      </span>
-                      <span>{t(card.title)}</span>
-                    </Button>
-                  ))}
-                </div>
-              </Popover>
-            </div>
-          </div>
+            <CreationHome
+              active={active}
+              onEnterMode={(mode, designModule, options) => {
+                enterMode(mode, designModule, options);
+                focusEditor();
+              }}
+            />
           )
         ) : (
           <>
           {displayChat && (
-          <ExecutionTimeline
-            chat={displayChat}
-            busy={busy || Boolean(pendingSubmission)}
-            sending={sending || scaffoldingGame || Boolean(pendingSubmission)}
-            hideApprovals
-            continueDisabled={sending || scaffoldingGame || busy || hasPendingApproval || runnableEngines.length === 0}
-            engineLabel={effectiveAgents.find(a => a.id === displayChat.engine)?.label ?? displayChat.engine}
-            activeViewerArtifactId={activeViewerArtifactId}
-            onOpenArtifactId={onOpenArtifactId}
-            onOpenChangedFile={onOpenChangedFile}
-            onPreviewAttachment={onPreviewAttachment}
-            onOpenFilePath={onOpenFilePath}
-            onOpenWebUrl={onOpenWebUrl}
-            onCopyText={onCopyText}
-            onNotify={onNotify}
-            onRateTurn={onRateTurn}
-            onOpenAccountSettings={onOpenAccountSettings}
-            onTriggerActionCard={onTriggerActionCard}
-            onResumeAfterAccount={onResumeAfterAccount}
-            onOpenActionCardSettings={onOpenActionCardSettings}
-            onOpenInDesignStudio={onOpenInDesignStudio}
-            onOpenInMotionStudio={onOpenInMotionStudio}
-            onOpenInAssets={onOpenInAssets}
-            onOpenInBrandKit={onOpenInBrandKit}
-            onApprove={onApprove}
-            onContinue={() => void onSend(t('Continue from where you stopped and finish the task.'))}
-          />
+          <Suspense fallback={<div className="om-sa-loading"><OpenDesignLoadingMark height={26} /></div>}>
+            <LazyExecutionTimeline
+              chat={displayChat}
+              busy={busy || Boolean(pendingSubmission)}
+              sending={sending || scaffoldingGame || Boolean(pendingSubmission)}
+              hideApprovals
+              continueDisabled={sending || scaffoldingGame || busy || hasPendingApproval || runnableEngines.length === 0}
+              engineLabel={effectiveAgents.find(a => a.id === displayChat.engine)?.label ?? displayChat.engine}
+              activeViewerArtifactId={activeViewerArtifactId}
+              onOpenArtifactId={onOpenArtifactId}
+              onOpenChangedFile={onOpenChangedFile}
+              onPreviewAttachment={onPreviewAttachment}
+              onOpenFilePath={onOpenFilePath}
+              onOpenWebUrl={onOpenWebUrl}
+              onCopyText={onCopyText}
+              onNotify={onNotify}
+              onRateTurn={onRateTurn}
+              onOpenAccountSettings={onOpenAccountSettings}
+              onTriggerActionCard={onTriggerActionCard}
+              onResumeAfterAccount={onResumeAfterAccount}
+              onOpenActionCardSettings={onOpenActionCardSettings}
+              onOpenInDesignStudio={onOpenInDesignStudio}
+              onOpenInMotionStudio={onOpenInMotionStudio}
+              onOpenInAssets={onOpenInAssets}
+              onOpenInBrandKit={onOpenInBrandKit}
+              onApprove={onApprove}
+              onContinue={() => void onSend(t('Continue from where you stopped and finish the task.'))}
+              agentRecovery={authRecovery}
+              onSignInAgent={signInTarget ? () => setSignInAgentId(signInTarget.id) : undefined}
+              onSwitchAgent={engineId => void resendFailedTurn(engineId)}
+              onRetryTurn={() => void resendFailedTurn()}
+            />
+            <SuspenseMountSignal onMount={scrollTimelineToBottom} />
+          </Suspense>
           )}
-          <GamePublishThread
-            chatId={chat?.id}
-            messages={displayChat?.messages}
-            onOpenPanel={artifactId => {
-              onOpenArtifactId(artifactId);
-              gamePublishActions.reopen(artifactId);
-            }}
-            onNotify={onNotify}
-          />
+          {signInDialogAgent && (
+            <AgentLaunchDialog
+              choice={{ agent: signInDialogAgent.id, model: 'default' }}
+              agent={signInDialogAgent}
+              action="login"
+              onClose={() => {
+                const agentId = signInDialogAgent.id;
+                setSignInAgentId(null);
+                void gatewayRequest(`settings/agents/${agentId}/inspect`, 'POST', {})
+                  .catch(() => undefined)
+                  .finally(() => notifyAgentsChanged());
+              }}
+            />
+          )}
           </>
             )}
           </div>
@@ -1964,14 +2281,17 @@ export function ConversationStream({
       {createPortal(<div className="om-sa-composer-wrap">
         {hasPendingApproval && (
           <div className="om-sa-approval-dock" role="region" aria-label={t('Approval needed')}>
-            {pendingApprovals.map(approval => (
-              <ApprovalCard
-                key={approval.id}
-                approval={approval}
-                sending={sending || scaffoldingGame}
-                onApprove={onApprove}
-              />
-            ))}
+            <Suspense fallback={null}>
+              {pendingApprovals.map(approval => (
+                <LazyApprovalCard
+                  key={approval.id}
+                  approval={approval}
+                  sending={sending || scaffoldingGame}
+                  onApprove={onApprove}
+                />
+              ))}
+              <SuspenseMountSignal onMount={scrollApprovalToBottom} />
+            </Suspense>
           </div>
         )}
         {queuedMessages.length > 0 && (
@@ -2076,7 +2396,15 @@ export function ConversationStream({
             )}
           </div>
         )}
-        {agentsLoaded && !runnableEngines.length && (
+        {agentsLoaded && !runnableEngines.length && showHostHandoff && launchHostAgent && (
+          <HostAppHandoff
+            hostAgent={launchHostAgent}
+            idea={gameBrief || text}
+            onCopied={copied => onHostPromptCopied?.(copied)}
+            onConfigure={onOpenAgentSettings}
+          />
+        )}
+        {agentsLoaded && !runnableEngines.length && !showHostHandoff && (
           <div className="om-sa-agent-banner">
             <RemixIcon name="plug-line" size={15} />
             <span>
@@ -2104,27 +2432,7 @@ export function ConversationStream({
           </div>
         )}
 
-        {activeMode && (
-          <ModeComposerTopBar
-            active={active}
-            modeId={activeMode.id}
-            options={modeOptions}
-            attachments={attachments}
-            disabled={sending || hasPendingApproval}
-            onChange={changeLandingOptions}
-            onCatalogChange={handleCatalogChange}
-            onOpenResourcePicker={category => {
-              setMentionCategory(mapResourceTabToMentionCategory(category));
-              setMentionMenuSource('plus');
-              setMentionQuery('');
-              setMentionMenuOpen(true);
-            }}
-            onOpenModelSettings={() => {
-              if (onOpenModelSettings) onOpenModelSettings();
-              else onOpenAgentSettings();
-            }}
-          />
-        )}
+        {activeMode?.id !== 'game' && modeTopBar}
 
         <div
           ref={composerShellRef}
@@ -2132,6 +2440,7 @@ export function ConversationStream({
           data-approval-pending={hasPendingApproval || undefined}
           data-editing-queued={Boolean(editingQueuedId) || undefined}
         >
+          {gameHeroOnScreen && modeTopBar}
           {hasPendingApproval && (
             <div className="om-sa-composer-approval-notice" role="status" aria-live="polite">
               <span className="om-sa-composer-approval-icon" aria-hidden="true">
@@ -2350,7 +2659,12 @@ export function ConversationStream({
             query={mentionQuery}
             category={mentionCategory}
             currentChatId={chat?.id}
-            workingDir={activeMode?.id === 'coding' ? modeOptions.codingWorkdir.trim() || chat?.workingDir : chat?.workingDir}
+            workingDir={
+              activeMode?.id === 'coding' && modeOptions.codingWorkdir.trim()
+                && (!chat?.id || modeOptions.codingWorkdir.trim() !== (chat.workingDir ?? '').trim())
+                ? modeOptions.codingWorkdir.trim()
+                : undefined
+            }
             activeArtifacts={activeArtifacts}
             conversations={conversations}
             selected={attachments}
@@ -2403,7 +2717,7 @@ export function ConversationStream({
                   : t('Send a follow-up to steer the current run…');
               }
               if (!activeMode && chat && chat.messages.length > 0) {
-                const primaryDeliverable = [...chat.artifacts].reverse().find(a => a.kind !== 'workspace-file' && a.kind !== 'web');
+                const primaryDeliverable = selectPrimaryDeliverableArtifact(chat.artifacts);
                 if (primaryDeliverable) {
                   const rawLabel = (primaryDeliverable.title || chat.title || '').split('·')[0].trim();
                   const shortTitle = rawLabel.length > 18 ? `${rawLabel.slice(0, 18)}…` : rawLabel;
@@ -2482,7 +2796,7 @@ export function ConversationStream({
                 icon={<RemixIcon name={uploading ? 'loader-4-line' : 'add-line'} size={18} />}
               />
 
-              {active && activeMode && (
+              {active && activeMode && !gameConversation && (
                 <span className="om-sa-active-mode-pill" data-mode={activeMode.id}>
                   <Select
                     appearance="boxed"
@@ -2509,7 +2823,7 @@ export function ConversationStream({
                 </span>
               )}
 
-              {activeMode && (
+              {activeMode && !gameConversation && (
                 <ModeComposerControls
                   active={active}
                   modeId={activeMode.id}
@@ -2529,12 +2843,14 @@ export function ConversationStream({
                 runtimes={runtimes}
                 runtimeOnline={runtimeOnline}
                 engineChoices={engineChoices}
+                noRunnableAgent={agentsLoaded && runnableEngines.length === 0}
                 browsingEngine={browsingEngine}
                 inspectingEngine={inspectingEngine}
                 onBrowseEngine={setBrowsingEngine}
                 onChangeSelection={onChangeSelection}
                 onOpenRuntimeSettings={onOpenRuntimeSettings}
                 onOpenAgentSettings={onOpenAgentSettings}
+                mediaToolsExpected={!codingConversation}
               />
             </div>
 

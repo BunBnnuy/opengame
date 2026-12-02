@@ -30,7 +30,7 @@ test('plugin onboarding entry and its shared contract resolve inside every distr
   assert(reference, 'Onboarding must reach the canonical installation-success contract');
   const contract = path.posix.normalize(path.posix.join(path.posix.dirname(entry), reference.split('#')[0]));
   assert.equal(contract, 'docs/install.md');
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = new Set(await distributionFiles(profile));
     assert(files.has(entry), 'The declared onboarding entry must ship');
     assert(files.has(contract), 'Its relative contract must ship');
@@ -39,7 +39,7 @@ test('plugin onboarding entry and its shared contract resolve inside every distr
 });
 
 test('every distribution preserves public workflow dependencies and licenses while excluding development material', async () => {
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = new Set(await distributionFiles(profile));
     for (const file of ['AGENTS.md', 'CLAUDE.md', ...designSystemDocuments, ...designSystemRuntimeFiles.map(file => 'packages/design-system/' + file)]) {
       assert(files.has(file), 'Missing shared design system dependency: ' + file);
@@ -52,10 +52,10 @@ test('every distribution preserves public workflow dependencies and licenses whi
     assert(![...files].some(file => (file.startsWith('library/templates/catalog/') && !onboardingSourceFiles.includes(file)) || /scripts\/(?:template-library|check-template-library)\.ts$/.test(file)), 'The source catalog and contribution tools must not inflate application packages');
     for (const file of ['docs/assets.md', 'docs/generation-options.md', 'gateway/asset-library.ts', 'gateway/account-media.ts', 'gateway/asset-chat.ts', 'gateway/asset-read.ts', 'shared/asset-tools.ts', 'shared/generation-options.ts']) assert(files.has(file), 'Missing asset runtime or guide: ' + file);
     for (const file of ['scripts/prepare-font.ts', 'scripts/font-specimen.ts', 'shared/font-catalog.ts', 'shared/import-font.ts', 'skills/openmotion-video/fonts/catalog.json']) assert(files.has(file), 'Missing font dependency: ' + file);
-    for (const file of ['game-projects.ts', 'shared/game-contract.ts', 'shared/game-tools.ts', 'skills/openmotion-game/SKILL.md', 'skills/openmotion-game/LICENSE-HIGGSFIELD']) assert(files.has(file), 'Missing Game Studio dependency: ' + file);
-    for (const file of ['scripts/game-glb-inspect.mjs', 'templates/game-kits/coop-3d/index.html', 'templates/game-kits/coop-3d/client.js', 'templates/game-kits/coop-3d/logic.js', 'templates/game-kits/coop-3d/style.css', 'templates/game-kits/vendor/three.module.min.js', 'templates/game-kits/vendor/GLTFLoader.js', 'templates/game-kits/vendor/SkeletonUtils.js', 'templates/game-kits/vendor/BufferGeometryUtils.js', 'templates/game-kits/vendor/HumanoidRigController.js', 'templates/game-kits/characters/Mage.glb', 'templates/game-kits/characters/Knight.glb', 'templates/game-kits/characters/LICENSE-KayKit.txt']) assert(files.has(file), 'Missing offline game kit dependency: ' + file);
+    for (const file of ['game-projects.ts', 'shared/game-contract.ts', 'shared/game-tools.ts', 'shared/community-games.ts', 'shared/community-more-games.json', 'shared/community-game-briefs.json', 'templates/game-downloads.json', 'skills/openmotion-game/SKILL.md', 'skills/openmotion-game/LICENSE-HIGGSFIELD']) assert(files.has(file), 'Missing Game Studio dependency: ' + file);
+    for (const file of ['scripts/game-glb-inspect.mjs', 'templates/game-kits/coop-3d/index.html', 'templates/game-kits/coop-3d/client.js', 'templates/game-kits/coop-3d/logic.js', 'templates/game-kits/coop-3d/style.css', 'templates/game-kits/vendor/three.module.min.js', 'templates/game-kits/vendor/GLTFLoader.js', 'templates/game-kits/vendor/SkeletonUtils.js', 'templates/game-kits/vendor/BufferGeometryUtils.js', 'templates/game-kits/vendor/HumanoidRigController.js', 'templates/game-kits/vendor/VfxKit.js', 'templates/game-kits/vendor/CollisionProbe.js', 'templates/game-kits/vendor/GameFeel.js', 'templates/game-kits/vendor/VisualKit.js', 'templates/game-kits/vendor/LICENSE-GameFactory-3A.txt', 'templates/game-kits/vendor/NOTICE-GameFactory-3A.md', 'templates/game-kits/characters/Mage.glb', 'templates/game-kits/characters/Knight.glb', 'templates/game-kits/characters/LICENSE-KayKit.txt']) assert(files.has(file), 'Missing offline game kit dependency: ' + file);
     const gameTemplates = await readdir(new URL('../templates/games/', import.meta.url), { recursive: true, withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
-    for (const entry of gameTemplates) if (entry.isFile()) {
+    for (const entry of gameTemplates) if (entry.isFile() && !entry.name.startsWith('.')) {
       const relative = path.relative(fileURLToPath(new URL('../', import.meta.url)), path.join(entry.parentPath, entry.name)).split(path.sep).join('/');
       assert(files.has(relative), 'Missing shipped game template file: ' + relative);
     }
@@ -107,23 +107,24 @@ test('ZIP stores UTF-8 names and file sizes in local and central headers', () =>
 
 test('source and distribution expose only canonical Skill folders', async () => {
   const { readdir } = await import('node:fs/promises');
-  const core = ['opengame', 'openmotion', 'openmotion-design', 'openmotion-game', 'openmotion-media', 'openmotion-video'];
+  const core = ['opendesign', 'opengame', 'openmotion', 'openmotion-design', 'openmotion-game', 'openmotion-media', 'openmotion-video'];
   const library = ['openmotion-ad-script', 'openmotion-adaptive-layout', 'openmotion-ai-assistant-tour', 'openmotion-archive-collage', 'openmotion-article-illustrations', 'openmotion-aurora-gradient', 'openmotion-before-after', 'openmotion-bilingual-captions', 'openmotion-bold-type-poster', 'openmotion-brandkit', 'openmotion-bubble-field', 'openmotion-caption-styling', 'openmotion-card-carousel', 'openmotion-cards-and-text', 'openmotion-chalk-blueprint', 'openmotion-cinematic-logo', 'openmotion-clay-explainer', 'openmotion-color-pop-poster', 'openmotion-content-cover', 'openmotion-coral-title-cards', 'openmotion-corner-frames', 'openmotion-dark-premium-poster', 'openmotion-design-remix', 'openmotion-design-styles', 'openmotion-digital-human-presenter', 'openmotion-doc-promo', 'openmotion-echo-stack-type', 'openmotion-edit-to-script', 'openmotion-editorial-explainer', 'openmotion-editorial-poster', 'openmotion-editorial-webinar', 'openmotion-electric-impact-type', 'openmotion-felt-stop-motion', 'openmotion-flat-beat', 'openmotion-flat-card-explainer', 'openmotion-flat-lay-product', 'openmotion-folder-pop', 'openmotion-footage-to-handpainted', 'openmotion-giant-flip-type', 'openmotion-glitch-logo-sting', 'openmotion-growth-teardown', 'openmotion-hand-drawn-explainer', 'openmotion-hidden-feature-demo', 'openmotion-highlighter-notes', 'openmotion-in-hand-product', 'openmotion-ink-ribbon', 'openmotion-isometric-card-flight', 'openmotion-juicy-splash-poster', 'openmotion-light-shadow-product', 'openmotion-liquid-blob', 'openmotion-liquid-glass-logo', 'openmotion-liquid-logo', 'openmotion-livestream-clips', 'openmotion-magnet-particles', 'openmotion-manifesto-pop', 'openmotion-monochrome-magazine', 'openmotion-motion-graphic-placement', 'openmotion-multi-clips-to-reels', 'openmotion-multicam-edit', 'openmotion-mystery-box-reveal', 'openmotion-neon-outline-type', 'openmotion-nova-intro', 'openmotion-one-bit-dither', 'openmotion-orange-unfiltered', 'openmotion-paper-collage-explainer', 'openmotion-paper-diorama', 'openmotion-paper-map-journey', 'openmotion-paper-stop-motion', 'openmotion-pastel-flat-2d', 'openmotion-pixel-art-explainer', 'openmotion-pop-style', 'openmotion-premium-halo', 'openmotion-presenter-story', 'openmotion-push-in-type', 'openmotion-quantum-particles', 'openmotion-red-pen-archive', 'openmotion-relight-reveal', 'openmotion-retro-flat-scene', 'openmotion-retro-print-poster', 'openmotion-ring-mask-reveal', 'openmotion-runway-rebel', 'openmotion-sale-carousel', 'openmotion-sale-countdown', 'openmotion-sale-promo', 'openmotion-shortlist-shorts', 'openmotion-shot-breakdown', 'openmotion-shutter-bands', 'openmotion-smooth-wipes', 'openmotion-spec-sheet', 'openmotion-splash-float-product', 'openmotion-split-slot-type', 'openmotion-step-by-step-tutorial', 'openmotion-sticker-bounce', 'openmotion-sticker-peel', 'openmotion-storyboard-to-motion', 'openmotion-storybook-myth', 'openmotion-surreal-3d-poster', 'openmotion-talking-head-recreation', 'openmotion-time-freeze', 'openmotion-translucent-glass', 'openmotion-velocity-lines', 'openmotion-video-dubbing', 'openmotion-website-launch', 'openmotion-whiteboard-doodle', 'openmotion-whiteboard-marker', 'openmotion-wireframe-style'];
   assert.deepEqual((await readdir(new URL('../skills/', import.meta.url))).filter(name => !name.startsWith('.')).sort(), core);
   assert.deepEqual((await readdir(new URL('../library/skills/', import.meta.url))).sort(), library);
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = await distributionFiles(profile);
     const roots = [...new Set(files.filter(file => /^(?:library\/)?skills\//.test(file)).map(file => file.split('/').at(file.startsWith('library/') ? 2 : 1)))];
-    assert(roots.length >= 4);
-    assert(!roots.includes('opengame') && !roots.includes('openmotion'), 'Entry Skills stay outside runtime package distributions');
-    assert(roots.every(name => name?.startsWith('openmotion-')), roots.join(', '));
+    assert(roots.length >= 5);
+    assert(roots.includes('opendesign'), 'Unified OpenDesign Skill must ship in runtime distributions');
+    assert(!roots.includes('opengame') && !roots.includes('openmotion'), 'Legacy entry Skills stay outside runtime package distributions');
+    assert(roots.every(name => name === 'opendesign' || name?.startsWith('openmotion-')), roots.join(', '));
   }
 });
 
 // Source snapshots intentionally omit optional showcase media. This checks the
 // same positive distribution inventory for both profiles without fetching it.
 test('unchanged export guidance and helpers survive lightweight distribution', async () => {
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = new Set(await distributionFiles(profile, file => /\.(?:md|mjs|ts|json|ya?ml)$/.test(file)));
     for (const file of ['references/template-to-video/unchanged-export.md', 'scripts/delivery.mjs', 'scripts/playback.mjs']) {
       assert(files.has('skills/openmotion-video/' + file), 'Missing delivery dependency: ' + file);
@@ -136,16 +137,25 @@ test('unchanged export guidance and helpers survive lightweight distribution', a
 });
 
 test('asset naming contracts and runtime dependencies survive lightweight distribution', async () => {
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = new Set(await distributionFiles(profile, file => /\.(?:md|mjs|ts|json|ya?ml)$/.test(file)));
     for (const file of ['project-asset-names.ts', 'shared/asset-names.ts', 'shared/asset-name-ui.json', 'skills/openmotion-media/references/materials.md', 'skills/openmotion-video/references/shared/materials.md']) assert.ok(files.has(file), file);
   }
 });
 
 test('review comments service and contract survive lightweight distribution', async () => {
-  for (const profile of ['phase1', 'legacy']) {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
     const files = new Set(await distributionFiles(profile, file => /\.(?:md|mjs|js|ts|json|ya?ml)$/.test(file)));
     for (const file of ['review-comments.ts', 'shared/review-comments.ts', 'shared/project-management.ts']) assert.ok(files.has(file), file);
+  }
+});
+
+test('community game showcase module and data survive lightweight distribution', async () => {
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
+    const files = new Set(await distributionFiles(profile, file => /\.(?:ts|json)$/.test(file)));
+    for (const file of ['shared/community-games.ts', 'shared/community-more-games.json', 'shared/community-game-briefs.json']) {
+      assert.ok(files.has(file), file);
+    }
   }
 });
 
@@ -215,8 +225,10 @@ test('standalone MCP SDK accepts stateless requests without node_modules', async
 });
 
 test('offline game kit, handbook, binary characters, inspector and licenses survive lightweight packaging', async () => {
-  for (const profile of ['phase1', 'legacy']) {
-    const files = new Set(await distributionFiles(profile, file => file.startsWith('templates/game-kits/') || file.startsWith('skills/openmotion-game/') || file === 'scripts/game-glb-inspect.mjs'));
+  for (const profile of ['phase1', 'legacy', 'opendesign']) {
+    const files = new Set(await distributionFiles(profile, file =>
+      file.startsWith('templates/game-kits/') || file.startsWith('skills/') || file === 'scripts/game-glb-inspect.mjs',
+    ));
     const entries = await readdir(new URL('../templates/game-kits/', import.meta.url), {recursive:true,withFileTypes:true});
     assert(files.has('scripts/game-glb-inspect.mjs'));
     assert(files.has('skills/openmotion-game/SKILL.md'));

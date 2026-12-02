@@ -4,13 +4,16 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountSummary } from '../../../shared/provider-directory';
 import { I18nProvider, type Locale } from '../i18n/I18n';
-import { AccountSettings } from './AccountSettings';
+import { AccountSettings, fetchAccountSummary } from './AccountSettings';
+import { setPendingAttribution } from './entitlementAttribution';
 import { GITHUB_REPOSITORY } from './githubRepository';
 import { notifyProvidersChanged } from './useProviderDirectory';
+import { trackMotion } from './tracking';
 
 const hooks = vi.hoisted(() => ({ account: undefined as unknown, request: vi.fn() }));
 vi.mock('./gatewayClient', () => ({ gatewayRequest: hooks.request }));
 vi.mock('./useProviderDirectory', () => ({ notifyProvidersChanged: vi.fn() }));
+vi.mock('./tracking', () => ({ trackMotion: vi.fn(async () => 'queued') }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root | undefined;
 afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ''; vi.clearAllMocks(); });
@@ -30,13 +33,60 @@ const uuid = /^[0-9a-f-]{36}$/;
 it('leaves the activation page to the browser and leads with the link only when the browser did not open', async () => {
   let page = await open({ state: 'authorizing', authorizationUrl: activation, userCode: 'TEST-123', browserOpened: true });
   expect(page.querySelector('[role=status]')?.textContent).toBe('Waiting for browser authorization…TEST-123');
-  const fallback = button(page, "Didn't open? Click here") as HTMLAnchorElement;
+  expect(page.querySelector('[data-account-auth-url]')?.textContent).toBe(activation);
+  const fallback = button(page, 'Continue in browser') as HTMLAnchorElement;
   expect(fallback.href).toBe(activation); expect(fallback.hasAttribute('data-primary')).toBe(false);
-  expect(actions(page)).toEqual(["Didn't open? Click here", 'Cancel']);
+  expect(actions(page)).toEqual(['Continue in browser', 'Copy sign-in link', 'Cancel']);
   act(() => root!.unmount()); document.body.innerHTML = '';
   page = await open({ state: 'authorizing', authorizationUrl: activation, userCode: 'TEST-123', browserOpened: false });
   expect(button(page, 'Continue in browser')?.hasAttribute('data-primary')).toBe(true);
   expect(page.querySelectorAll(`a[href="${activation}"]`)).toHaveLength(1);
+});
+
+it('refreshes a pending sign-in on return and keeps using the original authorization', async () => {
+  const page = await open({ state: 'authorizing', authorizationUrl: activation });
+  hooks.request.mockClear();
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect(hooks.request.mock.calls).toEqual([['settings/account']]);
+  expect((button(page, 'Continue in browser') as HTMLAnchorElement).href).toBe(activation);
+
+  hooks.account = { state: 'signed-in', plan: 'free', consoleUrl: '' };
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+  expect(button(page, 'Continue in browser')).toBeUndefined();
+  expect(page.textContent).toContain('Connected to OpenDesign');
+  hooks.request.mockClear();
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  expect(hooks.request).not.toHaveBeenCalled();
+});
+
+it('copies the authorization link with verified success feedback and reports an error if clipboard copy fails', async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  let page = await open({ state: 'authorizing', authorizationUrl: activation, userCode: 'TEST-123', browserOpened: true });
+  expect(page.querySelector('[data-account-auth-url]')?.textContent).toBe(activation);
+  await act(async () => button(page, 'Copy sign-in link')!.click());
+  expect(writeText).toHaveBeenCalledWith(activation);
+  expect(button(page, 'Sign-in link copied')).toBeTruthy();
+  expect(document.body.textContent).toContain('Sign-in link copied');
+
+  // When both Clipboard API and execCommand fail, do not enter the copied state or show a false success toast.
+  act(() => root!.unmount()); document.body.innerHTML = '';
+  writeText.mockRejectedValueOnce(new Error('denied'));
+  const execCommand = vi.fn(() => false);
+  const originalExecCommand = document.execCommand;
+  Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true });
+  try {
+    page = await open({ state: 'authorizing', authorizationUrl: activation, userCode: 'TEST-123', browserOpened: true });
+    await act(async () => button(page, 'Copy sign-in link')!.click());
+    expect(button(page, 'Sign-in link copied')).toBeUndefined();
+    expect(button(page, 'Copy sign-in link')).toBeTruthy();
+    expect(document.body.textContent).toContain('Could not copy. Select and copy the text manually.');
+  } finally {
+    Object.defineProperty(document, 'execCommand', { value: originalExecCommand, configurable: true });
+  }
 });
 
 it('says it is connecting until the link exists, then syncing with nothing left to click', async () => {
@@ -52,7 +102,7 @@ it('says it is connecting until the link exists, then syncing with nothing left 
 });
 
 it('explains a missing sign-in component, offers Retry and a copyable command that installs it where the service looks', async () => {
-  const command = "npm install --prefix '/opt/openmotion/data/account/runtime' --ignore-scripts @powerformer/vela-cli@0.1.10";
+  const command = "npm install --prefix '/opt/openmotion/data/account/runtime' --ignore-scripts @powerformer/vela-cli@0.1.12";
   const writeText = vi.fn(async () => {}); Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
   const page = await open({ state: 'signed-out', errorCode: 'connector_unavailable', connectorInstall: { command },
     error: "OpenMotion couldn't find npm to set up the OpenDesign sign-in component. Run this command in a terminal, then select Retry:" }, 'zh-CN');
@@ -255,4 +305,105 @@ it('offers Free and Go accounts an upgrade through the registered entry source, 
   }
   const paid = await open({ state: 'signed-in', user: { email: 'ada@example.test' }, plan: 'plus', balance: '12.00' }, 'en', 'subscription');
   expect(paid.querySelector('[data-guide="upgrade"]')).toBeNull();
+});
+
+it('forwards pending studio/modality and URL entry_from attribution across login, subscription, and checkout-return refresh', async () => {
+  const originalUrl = window.location.href;
+  try {
+    window.history.replaceState(null, '', '/settings/providers?provider=account&entry_from=agent_game_publish_signed_out');
+    const signInEntryId = '11111111-2222-4333-8444-555555555555';
+    setPendingAttribution('sign_in', 'studio_generate', signInEntryId, { studioId: 'design', modality: 'video' });
+    const page = await open({ state: 'signed-out' }, 'en', 'account');
+    await act(async () => button(page, 'Sign in now')!.click());
+    expect(hooks.request).toHaveBeenCalledWith('settings/account/login', 'POST', {
+      hookId: 'studio_generate',
+      entryId: signInEntryId,
+      studioId: 'design',
+      modality: 'video',
+      entryFrom: 'agent_game_publish_signed_out',
+    });
+
+    act(() => root!.unmount()); document.body.innerHTML = '';
+    vi.clearAllMocks();
+    window.history.replaceState(null, '', '/settings/providers?provider=account&entry_from=agent_media_upgrade_go');
+    const subEntryId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    setPendingAttribution('subscription', 'studio_free_gate', subEntryId, { studioId: 'assets', modality: 'audio' });
+    const subPage = await open({ state: 'signed-in', plan: 'go', balance: '0.00' }, 'en', 'subscription');
+    hooks.request.mockImplementation(async (route: string) => route === 'settings/account/subscription' ? { opened: true } : hooks.account);
+    hooks.request.mockClear();
+    await act(async () => button(subPage, 'Upgrade to Plus')!.click());
+    expect(hooks.request).toHaveBeenCalledWith('settings/account/subscription', 'POST', {
+      hookId: 'studio_free_gate',
+      entryId: subEntryId,
+      studioId: 'assets',
+      modality: 'audio',
+      entryFrom: 'agent_media_upgrade_go',
+    });
+
+    hooks.account = { state: 'signed-in', plan: 'plus', balance: '10.00', consoleUrl: 'https://open-design.ai/cloud' };
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    const refreshCall = vi.mocked(trackMotion).mock.calls.find(([event]) => event === 'entitlement_refresh_result');
+    expect(refreshCall?.[1]).toMatchObject({
+      page_name: 'settings',
+      hook_id: 'studio_free_gate',
+      entry_id: subEntryId,
+      outcome: 'success',
+      plan_changed: true,
+      studio_id: 'assets',
+      modality: 'audio',
+      entry_from: 'agent_media_upgrade_go',
+    });
+  } finally {
+    window.history.replaceState(null, '', originalUrl);
+  }
+});
+
+it('coalesces simultaneous cold-start settings/account reads without caching settled responses', async () => {
+  let resolveFirst!: (value: AccountSummary) => void;
+  const firstResponse = new Promise<AccountSummary>(resolve => { resolveFirst = resolve; });
+  hooks.request.mockReturnValueOnce(firstResponse);
+
+  const a = fetchAccountSummary({ coalesce: true });
+  const b = fetchAccountSummary({ coalesce: true });
+  expect(hooks.request).toHaveBeenCalledTimes(1);
+  expect(a).toBe(b);
+
+  const freshAccount: AccountSummary = { state: 'signed-in', plan: 'plus', balance: '5.00', consoleUrl: 'https://open-design.ai/cloud' };
+  hooks.request.mockResolvedValueOnce(freshAccount);
+  const nonCoalesced = await fetchAccountSummary({ coalesce: false });
+  expect(hooks.request).toHaveBeenCalledTimes(2);
+  expect(nonCoalesced).toEqual(freshAccount);
+
+  const initialAccount: AccountSummary = { state: 'signed-out', consoleUrl: 'https://open-design.ai/cloud' };
+  resolveFirst(initialAccount);
+  expect(await a).toEqual(initialAccount);
+
+  hooks.request.mockResolvedValueOnce(freshAccount);
+  expect(await fetchAccountSummary({ coalesce: true })).toEqual(freshAccount);
+  expect(hooks.request).toHaveBeenCalledTimes(3);
+
+  // Rejection clears pendingAccountSummary so subsequent calls retry cleanly.
+  hooks.request.mockRejectedValueOnce(new Error('gateway down'));
+  const failedA = fetchAccountSummary({ coalesce: true });
+  const failedB = fetchAccountSummary({ coalesce: true });
+  expect(failedA).toBe(failedB);
+  await expect(failedA).rejects.toThrow('gateway down');
+  await expect(failedB).rejects.toThrow('gateway down');
+
+  hooks.request.mockResolvedValueOnce(freshAccount);
+  expect(await fetchAccountSummary({ coalesce: true })).toEqual(freshAccount);
+  expect(hooks.request).toHaveBeenCalledTimes(5);
+
+  // Billing refresh bypasses and clears any in-flight coalesced read.
+  let resolveStale!: (value: AccountSummary) => void;
+  hooks.request.mockReturnValueOnce(new Promise<AccountSummary>(resolve => { resolveStale = resolve; }));
+  const stalePending = fetchAccountSummary({ coalesce: true });
+  hooks.request.mockResolvedValueOnce(freshAccount);
+  expect(await fetchAccountSummary({ billing: true })).toEqual(freshAccount);
+  hooks.request.mockResolvedValueOnce(freshAccount);
+  const afterBilling = fetchAccountSummary({ coalesce: true });
+  expect(afterBilling).not.toBe(stalePending);
+  expect(await afterBilling).toEqual(freshAccount);
+  resolveStale(initialAccount);
+  await stalePending;
 });

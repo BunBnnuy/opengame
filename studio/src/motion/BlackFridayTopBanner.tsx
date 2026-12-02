@@ -7,6 +7,7 @@ import { BLACK_FRIDAY_CAMPAIGN, COUNTDOWN_CYCLE_SECONDS, blackFridayActive, camp
 import { useCheckoutReturnRefresh } from './entitlementAttribution';
 import type { CreativePage } from './exploreTracking';
 import { trackMotion } from './tracking';
+import { routeUpgradeClick } from './upgradeRouting';
 
 export { COUNTDOWN_CYCLE_SECONDS, readBlackFridayCountdown };
 
@@ -62,14 +63,18 @@ export function BlackFridayTopBanner({ onClose, onExpire, trackingPage }: { onCl
     };
   }, [onExpire]);
 
-  const pricingHref = campaignPricingUrl(locale, 'openmotion_bf_banner', entryId);
+  const pricingHref = campaignPricingUrl(locale, 'openmotion_bf_banner', entryId, { studioId: 'header', modality: 'all' });
   const method = (event: MouseEvent) => event.detail === 0 ? 'keyboard' as const : 'pointer' as const;
   function claimOffer(event: MouseEvent<HTMLAnchorElement>) {
     const clickedEntryId = entryId;
     markCheckoutReturn(clickedEntryId);
-    void trackMotion('ui_click', { page_name: trackingPage, area: 'campaign_banner', element: 'claim_offer', campaign_id: BLACK_FRIDAY_CAMPAIGN, hook_id: 'bf_banner', entry_id: clickedEntryId, interaction_method: method(event) });
+    const interactionMethod = method(event);
     // Stamp the click time on the address the browser is about to open, then replace the id for the next click.
-    event.currentTarget.href = campaignPricingUrl(locale, 'openmotion_bf_banner', clickedEntryId);
+    event.currentTarget.href = campaignPricingUrl(locale, 'openmotion_bf_banner', clickedEntryId, { studioId: 'header', modality: 'all' });
+    routeUpgradeClick(event, 'openmotion_bf_banner', clickedEntryId, {
+      context: { studioId: 'header', modality: 'all' },
+      report: destination => void trackMotion('ui_click', { page_name: trackingPage, area: 'campaign_banner', element: 'claim_offer', campaign_id: BLACK_FRIDAY_CAMPAIGN, hook_id: 'bf_banner', entry_id: clickedEntryId, destination, interaction_method: interactionMethod }),
+    });
     window.setTimeout(() => setEntryId(newCampaignEntryId()), 0);
   }
   function close(event: MouseEvent) {
@@ -84,8 +89,8 @@ export function BlackFridayTopBanner({ onClose, onExpire, trackingPage }: { onCl
     aria: t('Black Friday campaign banner'),
     timerLabel: t('Ends in'),
     offerBefore: t('Black Friday lowest of the year! '),
-    offerHighlight: t('7-day unlimited image gen'),
-    offerAfter: t(' · Unlimited top models · Up to 50% off'),
+    offerHighlight: t('Unlimited Magi-2, Seedream 5.5, DeepSeek v4.1 Flash & more'),
+    offerAfter: t(' · Up to 50% off'),
     bfCta: t('Claim offer'),
     closeLabel: t('Close campaign banner'),
   };

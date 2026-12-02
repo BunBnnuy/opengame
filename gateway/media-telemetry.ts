@@ -7,6 +7,7 @@ import { ToolInputError } from '../shared/tool-input-error.ts';
 import { modelId as modelIdPattern, slug, uuid as uuidPattern } from '../tracking/core.ts';
 import { validHostContext, type HostContext } from '../tracking/host.ts';
 import {
+  extractCodexExitCode,
   extractErrorSource,
   extractHttpStatus,
   extractRequestedMediaParams,
@@ -34,6 +35,9 @@ import {
   type MediaGenerationRouteChannel,
   type MediaGenerationSpatialKind,
   type MediaTelemetryModality,
+  type NativeRuntimeErrorCodeTelemetry,
+  type NativeRuntimeSourceTelemetry,
+  type NativeRuntimeStageTelemetry,
 } from '../tracking/tool-fields.ts';
 import { productionApi } from './opendesign.ts';
 
@@ -212,6 +216,7 @@ export type StageTimingTracker = {
   get pipelineStep(): MediaGenerationPipelineStep | undefined;
   get remoteTerminal(): boolean;
   get hasRemoteId(): boolean;
+  get remoteId(): string | undefined;
   setActiveStage: (stage: MediaGenerationFailurePhase) => void;
   startRemoteDirect: (now?: number) => void;
   markStage: (
@@ -233,6 +238,7 @@ export function createStageTimingTracker(initialStage: MediaGenerationFailurePha
   let pipelineStep: MediaGenerationPipelineStep | undefined;
   let remoteTerminal = false;
   let hasRemoteId = false;
+  let remoteId: string | undefined;
   let uploadStartMs: number | undefined;
   let uploadMs: number | undefined;
   let remoteStartMs: number | undefined;
@@ -273,6 +279,7 @@ export function createStageTimingTracker(initialStage: MediaGenerationFailurePha
     get pipelineStep() { return pipelineStep; },
     get remoteTerminal() { return remoteTerminal; },
     get hasRemoteId() { return hasRemoteId; },
+    get remoteId() { return remoteId; },
     setActiveStage(stage: MediaGenerationFailurePhase) {
       activeStage = stage;
     },
@@ -281,7 +288,13 @@ export function createStageTimingTracker(initialStage: MediaGenerationFailurePha
     },
     markStage(phase, options = {}) {
       const now = options.now ?? Date.now();
-      if (options.remoteId) hasRemoteId = true;
+      if (options.pipelineStep && options.pipelineStep !== pipelineStep && !options.remoteId) {
+        remoteId = undefined;
+      }
+      if (options.remoteId) {
+        hasRemoteId = true;
+        remoteId = options.remoteId;
+      }
       if (options.remoteTerminal) remoteTerminal = true;
       if (options.pipelineStep) pipelineStep = options.pipelineStep;
 
@@ -416,17 +429,44 @@ export function classifyRejectionError(error: unknown): {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const lower = message.toLowerCase();
 
-  if (code === 'NATIVE_RUNTIME_NOT_READY' || message.startsWith('NATIVE_RUNTIME_NOT_READY:') || lower.includes('native runtime')) {
+  if (
+    code === 'WORKSPACE_LOCK_TIMEOUT'
+    || (
+      code !== 'PROCESS_LOCK_TIMEOUT'
+      && lower.includes('timed out waiting for openmotion lock')
+      && lower.includes('workspace.lock')
+    )
+  ) {
+    return { reason: 'WORKSPACE_LOCK_TIMEOUT', category: 'runtime_unavailable' };
+  }
+  if (
+    code === 'NATIVE_RUNTIME_NOT_READY'
+    || code === 'ASSET_MEDIA_RUNTIME_NOT_READY'
+    || message.startsWith('NATIVE_RUNTIME_NOT_READY:')
+    || message.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:')
+    || lower.includes('native runtime')
+  ) {
     return { reason: 'NATIVE_RUNTIME_MISSING', category: 'runtime_unavailable' };
+  }
+  if (code === 'OPTIONS_INVALID') {
+    return { reason: 'OPTIONS_INVALID', category: 'client_validation' };
+  }
+  if (code === 'ACCOUNT_NOT_ENTITLED') {
+    return { reason: 'ACCOUNT_NOT_ENTITLED', category: 'commercial_gate' };
+  }
+  if (code === 'ACCOUNT_SIGNED_OUT') {
+    return { reason: 'ACCOUNT_SIGNED_OUT', category: 'commercial_gate' };
   }
   if (message.startsWith('CAPABILITY_NOT_FOUND:')) return { reason: 'CAPABILITY_NOT_FOUND', category: 'client_validation' };
   if (message.startsWith('CAPABILITY_COMING_SOON:')) return { reason: 'CAPABILITY_COMING_SOON', category: 'provider_unavailable' };
   if (message.startsWith('CAPABILITY_DEPRECATED:')) return { reason: 'CAPABILITY_DEPRECATED', category: 'client_validation' };
   if (message.startsWith('CAPABILITY_CHANNEL_DISABLED:')) return { reason: 'CAPABILITY_CHANNEL_DISABLED', category: 'client_validation' };
+  if (message.startsWith('CODEX_IMAGE_CIRCUIT_OPEN:')) return { reason: 'CODEX_CIRCUIT_OPEN', category: 'provider_unavailable' };
   if (message.startsWith('CAPABILITY_UNAVAILABLE:')) return { reason: 'CAPABILITY_UNAVAILABLE', category: 'provider_unavailable' };
   if (message.startsWith('CAPABILITY_MODEL_INCOMPATIBLE:')) return { reason: 'CAPABILITY_MODEL_INCOMPATIBLE', category: 'client_validation' };
   if (message.startsWith('CAPABILITY_EXECUTOR_UNSUPPORTED:')) return { reason: 'CAPABILITY_MODEL_INCOMPATIBLE', category: 'client_validation' };
-  if (message.startsWith('REQUEST_ID_CONFLICT:') || message.startsWith('REQUEST_IN_PROGRESS:')) return { reason: 'IDEMPOTENCY_CONFLICT', category: 'client_validation' };
+  if (message.startsWith('REQUEST_ID_CONFLICT:')) return { reason: 'IDEMPOTENCY_CONFLICT', category: 'client_validation' };
+  if (message.startsWith('REQUEST_IN_PROGRESS:')) return { reason: 'REQUEST_IN_PROGRESS', category: 'client_validation' };
   if (message.startsWith('SAVE_NOT_AVAILABLE:')) return { reason: 'SAVE_UNAVAILABLE', category: 'local_storage' };
   if (message.startsWith('PROJECT_NOT_FOUND') || lower === 'project not found') return { reason: 'PROJECT_NOT_FOUND', category: 'project_missing' };
 
@@ -459,10 +499,21 @@ export function classifyRejectionError(error: unknown): {
     return { reason: 'REFERENCE_LIMIT_EXCEEDED', category: 'reference_invalid' };
   }
   if (lower.includes('pinned references or parameters.images')) return { reason: 'REFERENCE_CONFLICT', category: 'reference_invalid' };
+  const upstreamCode = extractUpstreamErrorCode(error);
+  const status = extractHttpStatus(error);
+  if (code === 'REFERENCE_TOO_LARGE' || upstreamCode === 'asset_too_large' || status === 413) {
+    return { reason: 'REFERENCE_TOO_LARGE', category: 'reference_invalid' };
+  }
+  if (code === 'REFERENCE_INVALID_FORMAT' || upstreamCode === 'unsupported_media_type' || status === 415) {
+    return { reason: 'REFERENCE_INVALID_FORMAT', category: 'reference_invalid' };
+  }
+  if (code === 'REFERENCE_ENCODER_UNAVAILABLE') {
+    return { reason: 'NATIVE_RUNTIME_MISSING', category: 'runtime_unavailable' };
+  }
   if (lower.includes('reference') && (lower.includes('png, jpeg') || lower.includes('format'))) {
     return { reason: 'REFERENCE_INVALID_FORMAT', category: 'reference_invalid' };
   }
-  if (lower.includes('reference') && (lower.includes('20 mib') || lower.includes('2 mib') || lower.includes('too large'))) {
+  if (lower.includes('reference') && (lower.includes('30 mib') || lower.includes('20 mib') || lower.includes('20 mb') || lower.includes('2 mib') || lower.includes('upload size limit') || lower.includes('upload limit') || lower.includes('too large'))) {
     return { reason: 'REFERENCE_TOO_LARGE', category: 'reference_invalid' };
   }
   if (lower.includes('asset_not_found') || lower.includes('asset_version_not_found') || lower.includes('asset versions')) {
@@ -556,6 +607,43 @@ export function recordMediaGenerationRequested(
   }, undefined, 'worker', normalizeTrackingHost(host));
 }
 
+export type RuntimeTelemetryFields = {
+  runtime_managed?: boolean;
+  runtime_stage?: NativeRuntimeStageTelemetry;
+  runtime_error_code?: NativeRuntimeErrorCodeTelemetry;
+  runtime_source?: NativeRuntimeSourceTelemetry;
+};
+
+const ALLOWED_RUNTIME_STAGES = new Set<NativeRuntimeStageTelemetry>(['idle', 'waiting', 'downloading', 'verifying', 'extracting', 'checking', 'ready', 'failed', 'missing', 'unknown']);
+const ALLOWED_RUNTIME_ERROR_CODES = new Set<NativeRuntimeErrorCodeTelemetry>(['download', 'timeout', 'integrity', 'disk_space', 'permission', 'platform', 'checking', 'execution', 'missing', 'unknown']);
+const ALLOWED_RUNTIME_SOURCES = new Set<NativeRuntimeSourceTelemetry>(['override', 'managed', 'system', 'none', 'unknown']);
+
+export function extractRuntimeTelemetryFields(error: unknown): RuntimeTelemetryFields {
+  if (!error || typeof error !== 'object') return {};
+  const rec = error as Record<string, unknown>;
+  const out: RuntimeTelemetryFields = {};
+  if (typeof rec.runtimeManaged === 'boolean') out.runtime_managed = rec.runtimeManaged;
+  else if (rec.details && typeof rec.details === 'object' && typeof (rec.details as { managed?: unknown }).managed === 'boolean') {
+    out.runtime_managed = (rec.details as { managed: boolean }).managed;
+  }
+  if (typeof rec.runtimeStage === 'string') {
+    out.runtime_stage = ALLOWED_RUNTIME_STAGES.has(rec.runtimeStage as NativeRuntimeStageTelemetry)
+      ? rec.runtimeStage as NativeRuntimeStageTelemetry
+      : 'unknown';
+  }
+  if (typeof rec.runtimeErrorCode === 'string') {
+    out.runtime_error_code = ALLOWED_RUNTIME_ERROR_CODES.has(rec.runtimeErrorCode as NativeRuntimeErrorCodeTelemetry)
+      ? rec.runtimeErrorCode as NativeRuntimeErrorCodeTelemetry
+      : 'unknown';
+  }
+  if (typeof rec.runtimeSource === 'string') {
+    out.runtime_source = ALLOWED_RUNTIME_SOURCES.has(rec.runtimeSource as NativeRuntimeSourceTelemetry)
+      ? rec.runtimeSource as NativeRuntimeSourceTelemetry
+      : 'unknown';
+  }
+  return out;
+}
+
 export function recordMediaGenerationRejected(
   tracking: OmTracking | undefined,
   input: MediaGenerationCommonInput & {
@@ -563,6 +651,7 @@ export function recordMediaGenerationRejected(
     hasIdempotencyKey: boolean;
     reason: MediaGenerationRejectionReason;
     category: MediaGenerationRejectionCategory;
+    cause?: unknown;
   },
   host?: HostContext,
 ) {
@@ -572,6 +661,7 @@ export function recordMediaGenerationRejected(
     has_idempotency_key: input.hasIdempotencyKey,
     rejection_reason: input.reason,
     rejection_category: input.category,
+    ...extractRuntimeTelemetryFields(input.cause),
     ...commonFields(input),
   }, undefined, 'worker', normalizeTrackingHost(host));
 }
@@ -719,6 +809,8 @@ export type RecordMediaGenerationResultInput = MediaGenerationCommonInput & Live
   cancelWaitMs?: number;
   remoteTerminal?: boolean;
   hasRemoteId: boolean;
+  remoteTaskId?: string;
+  providerOrigin?: string;
   isResumable?: boolean;
   savePending?: boolean;
   totalOutputBytes?: number;
@@ -742,16 +834,20 @@ export function resolveResultErrorFields(input: {
   errorCode?: MediaGenerationErrorCode;
   errorCategory?: MediaGenerationErrorCategory;
   httpStatus?: number;
+  codexExitCode?: number;
   upstreamErrorCode?: ReturnType<typeof extractUpstreamErrorCode>;
 } {
   if (input.jobState === 'completed') return {};
   const errorCode = mediaGenerationError(input.cause, input.failurePhase ?? input.fallbackPhase);
   const httpStatus = extractHttpStatus(input.cause);
+  const codexExitCode = input.providerKind === 'agent' || input.routeChannel === 'byok_agent'
+    ? extractCodexExitCode(input.cause)
+    : undefined;
   const errorCategory = mediaGenerationErrorCategory(errorCode, input.failurePhase, input.routeChannel);
   const upstreamErrorCode = input.providerKind === 'custom'
     ? undefined
     : extractUpstreamErrorCode(input.cause);
-  return { errorCode, errorCategory, httpStatus, upstreamErrorCode };
+  return { errorCode, errorCategory, httpStatus, codexExitCode, upstreamErrorCode };
 }
 
 export function recordMediaGenerationResult(
@@ -759,7 +855,7 @@ export function recordMediaGenerationResult(
   input: RecordMediaGenerationResultInput,
   host?: HostContext,
 ) {
-  const { errorCode, errorCategory, httpStatus, upstreamErrorCode } = resolveResultErrorFields({
+  const { errorCode, errorCategory, httpStatus, codexExitCode, upstreamErrorCode } = resolveResultErrorFields({
     jobState: input.jobState,
     cause: input.cause,
     failurePhase: input.failurePhase,
@@ -769,6 +865,12 @@ export function recordMediaGenerationResult(
   const total_output_bytes = input.totalOutputBytes !== undefined && input.jobState === 'completed'
     ? Math.min(MAX_OUTPUT_BYTES_FIELD, Math.max(0, Math.round(input.totalOutputBytes)))
     : undefined;
+  const officialAmrOrigin = productionApi.replace(/\/+$/, '');
+  const normalizedOrigin = typeof input.providerOrigin === 'string' ? input.providerOrigin.trim().replace(/\/+$/, '') : '';
+  const isOfficialAmr = (input.routeChannel === 'amr_account' || input.routeChannel === 'amr_opendesign')
+    && normalizedOrigin === officialAmrOrigin;
+  const rawRemoteTaskId = isOfficialAmr && typeof input.remoteTaskId === 'string' ? input.remoteTaskId : '';
+  const remote_task_id = /^[A-Za-z0-9_.-]{1,128}$/.test(rawRemoteTaskId) ? rawRemoteTaskId : undefined;
   tracking?.track('media_generation_result', {
     modality: input.modality,
     job_id: input.jobId,
@@ -789,6 +891,7 @@ export function recordMediaGenerationResult(
     attempt_kind: input.attemptKind,
     ...(typeof input.remoteTerminal === 'boolean' ? { remote_terminal: input.remoteTerminal } : {}),
     has_remote_id: input.hasRemoteId,
+    ...(remote_task_id ? { remote_task_id } : {}),
     ...(input.jobState === 'failed' && input.isResumable !== undefined ? { is_resumable: input.isResumable } : {}),
     ...(input.jobState !== 'completed' && input.savePending !== undefined ? { save_pending: input.savePending } : {}),
     ...(input.reconnectedCount ? { reconnected_count: Math.min(86_400_000, input.reconnectedCount) } : {}),
@@ -798,11 +901,13 @@ export function recordMediaGenerationResult(
     ...(input.lastActivePhase ? { last_active_phase: input.lastActivePhase } : {}),
     ...(input.cancelSource ? { cancel_source: input.cancelSource } : {}),
     ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+    ...(codexExitCode !== undefined ? { codex_exit_code: codexExitCode } : {}),
     ...(upstreamErrorCode ? { upstream_error_code: upstreamErrorCode } : {}),
     ...(errorCode ? { error_code: errorCode } : {}),
     ...(errorCategory ? { error_category: errorCategory } : {}),
     ...(input.previousErrorCode ? { previous_error_code: input.previousErrorCode } : {}),
     ...(input.previousFailurePhase ? { previous_failure_phase: input.previousFailurePhase } : {}),
+    ...(input.jobState === 'failed' ? extractRuntimeTelemetryFields(input.cause) : {}),
   }, undefined, 'worker', normalizeTrackingHost(host));
-  return { errorCode, errorCategory, httpStatus, upstreamErrorCode };
+  return { errorCode, errorCategory, httpStatus, codexExitCode, upstreamErrorCode };
 }

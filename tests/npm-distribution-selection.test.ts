@@ -63,7 +63,7 @@ test('packaged onboarding prepares and publishes real cards from the allowlist w
   const directory = await mkdtemp(path.join(tmpdir(), 'om-packaged-onboarding-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const runtimeFiles = new Set(['package.json', 'template-library.ts', 'hyperframes.ts',
-    'shared/export-spec.ts', 'shared/mcp-template-recommendations.ts', 'shared/onboarding-templates.ts', 'shared/tool-input-error.ts', ...onboardingSourceFiles,
+    'shared/export-spec.ts', 'shared/mcp-template-recommendations.ts', 'shared/onboarding-templates.ts', 'shared/kernel-mode.ts', 'shared/tool-input-error.ts', ...onboardingSourceFiles,
     'scripts/inline-onboarding.mjs', 'scripts/runtime-assets.mjs', 'scripts/onboarding-catalog.ts',
     'shared/template-config.ts', 'shared/template-config.json']);
   for (const profile of ['phase1', 'legacy']) {
@@ -112,6 +112,36 @@ test('both distribution profiles include the complete project archive entry poin
   const required = ['project-management.ts', 'shared/project-management.ts', 'project-archive.ts', 'shared/project-archive.ts', 'shared/project-zip.ts', 'gateway/project-archive-http.ts', 'scripts/zip.mjs', 'docs/project-archives.md'];
   for (const profile of ['phase1', 'legacy']) {
     assert.deepEqual(await distributionFiles(profile, file => required.includes(file)), [...required].sort());
+  }
+});
+
+test('packaged community showcase module resolves more-games and briefs without studio/src', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'om-packaged-community-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const required = [
+    'shared/community-games.ts',
+    'shared/community-more-games.json',
+    'shared/community-game-briefs.json',
+    'shared/game-contract.ts',
+  ];
+  for (const profile of ['phase1', 'legacy']) {
+    const installedRoot = path.join(directory, profile);
+    const files = await distributionFiles(profile, file => required.includes(file));
+    assert.deepEqual(files, [...required].sort());
+    for (const file of files) {
+      const target = path.join(installedRoot, file);
+      await mkdir(path.dirname(target), { recursive: true });
+      await cp(path.join(appRoot, file), target);
+    }
+    const output = JSON.parse(await runFile(process.execPath, [
+      '--experimental-strip-types',
+      '-e',
+      `import { lookupCommunityShowcaseDetail } from ${JSON.stringify('./' + path.posix.join('shared', 'community-games.ts'))};
+       const lantern = lookupCommunityShowcaseDetail('lanternfall');
+       const prince = lookupCommunityShowcaseDetail('community-little-prince');
+       console.log(JSON.stringify({ lanternId: lantern?.id, princeId: prince?.id, hasBrief: Boolean(prince?.remixBrief) }));`,
+    ], { cwd: installedRoot }));
+    assert.deepEqual(output, { lanternId: 'community-lanternfall', princeId: 'community-little-prince', hasBrief: true });
   }
 });
 

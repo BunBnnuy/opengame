@@ -1,9 +1,11 @@
+import '../../../packages/design-system/studio/discovery.css';
+import './sceneDiscovery.css';
 import { createPortal } from 'react-dom';
 import { useDialogBehavior } from '../components/ui/useDialogBehavior';
 import { useToast } from '../hooks/useToast';
 import { StudioToastViewport } from '../components/StudioToastViewport';
 import { Button } from 'open-design-ui/button';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { MotionIcon } from './icons';
 import { GitHubLink } from './GitHubLink';
 import { useI18n } from '../i18n/I18n';
@@ -13,14 +15,20 @@ import { ModelAvatar } from './settingsPrimitives';
 import { useMediaCatalog } from './useMediaCatalog';
 import { useAccountSummary } from './AccountSettings';
 import { mediaLabels, sceneDestination, type StudioDestination } from './creativeStudios';
+import type { GameCard } from '../../../shared/game-contract';
+import { isModelRunnableOnProvider } from '../../../shared/gateway';
 import { isOpenDesignProvider } from './imageMenuModels';
 import type { AssetDraft } from './AssetComposer';
+import { FableModelHubView } from './FableModelHubView';
+import type { FableAgentSelectionMatch } from './model-hubs/fableCollection';
 import { findModelHub, type HubShowcaseCase } from './modelHubs';
 import { HubVideoWall } from './HubVideoWall';
-import { setPendingAttribution } from './entitlementAttribution';
+import { setPendingAttribution, useCheckoutReturnRefresh } from './entitlementAttribution';
 import { reportHubClick, reportHubPageView } from './exploreTracking';
-import { campaignPricingUrl, newCampaignEntryId, pricingLinkTargetProps, useBlackFridayActive } from './campaignAttribution';
+import { openPlansDialogWith, routeUpgradeClick } from './upgradeRouting';
+import { BLACK_FRIDAY_CAMPAIGN, campaignPricingUrl, newCampaignEntryId, pricingLinkTargetProps, useBlackFridayActive } from './campaignAttribution';
 import { newTrackingId } from './pageTracking';
+import { send, slugField } from './reporting';
 import { BackToExploreButton } from './BackToExploreButton';
 import { X_VIDEO_ESCAPE_EVENT, isXVideoUrl, xVideoDocument } from './xVideoEmbed';
 
@@ -116,9 +124,10 @@ function ShowcaseHoverVideo({ src, poster }: { src: string; poster: string }) {
 }
 
 /** Aggregates one model family: what it is, what to make with it, and whether this installation can use it. */
-export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, onSettings, onStartScenario, hasProject = false }: {
-  id: string; hasProject?: boolean; onExplore: () => void; onProvider: (provider: string) => void; onModel: (id: string) => void;
+export function ModelHub({ id, backLabel, onExplore, onProvider, onModel, onUse, onScene, onSettings, onStartScenario, onPlayGame, onBuildGame, onRemixGame, hasProject = false }: {
+  id: string; backLabel?: string; hasProject?: boolean; onExplore: () => void; onProvider: (provider: string) => void; onModel: (id: string) => void;
   onUse: () => void; onScene?: (destination: StudioDestination, seed?: string | AssetDraft) => void; onSettings: (section: 'account' | 'subscription') => void; onStartScenario?: () => void;
+  onPlayGame?: (game: GameCard) => void; onBuildGame?: (preferredSelection?: FableAgentSelectionMatch | null) => void; onRemixGame?: (game: GameCard) => void;
 }) {
   const { t, locale } = useI18n();
   const bfActive = useBlackFridayActive();
@@ -160,7 +169,7 @@ export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, o
   const search = useRef<HTMLInputElement>(null);
   const searchShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
   const hub = findModelHub(id);
-  const { catalog, failed, retry } = useMediaCatalog(Boolean(hub));
+  const { catalog, failed, retry } = useMediaCatalog(Boolean(hub && hub.kind !== 'game'));
   const account = useAccountSummary();
   const signedIn = account.account?.state === 'signed-in';
   // One view per visit, once the sign-in state is known (or could not be read).
@@ -231,29 +240,73 @@ export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, o
       window.removeEventListener('resize', sync);
     };
   }, [selectedTag, id, locale]);
+  const isShowcaseHub = Boolean(hub?.cases && hub.cases.length > 0 && hub.videos.length === 0);
+  const promoBadgeText = hub?.promoBadge ? t(hub.promoBadge) : undefined;
+  const markBfPillCheckoutReturn = useCheckoutReturnRefresh('model_hub', 'model_hub_bf_pill');
+  const markPlansCheckoutReturn = useCheckoutReturnRefresh('model_hub', 'model_hub_upgrade');
+  const bfPillReportedRef = useRef<string | null>(null);
+  const bfPillImpressionEntryRef = useRef<{ hubId: string; entryId: string } | null>(null);
+  const showBfPill = Boolean(hub && bfActive && ((isShowcaseHub && promoBadgeText) || hub.kind === 'game'));
+  useEffect(() => {
+    if (!hub || !showBfPill) { bfPillImpressionEntryRef.current = null; return; }
+    if (bfPillImpressionEntryRef.current?.hubId !== hub.id) {
+      bfPillImpressionEntryRef.current = { hubId: hub.id, entryId };
+    }
+  }, [hub, showBfPill, entryId]);
   useEffect(() => {
     if (!hub || viewed.current || !accountKnown) return;
     viewed.current = true;
     reportHubPageView(hub.id, hasProject, signedIn);
   }, [hub, accountKnown, signedIn, hasProject]);
+  useEffect(() => {
+    if (!hub || !showBfPill) { bfPillReportedRef.current = null; return; }
+    if (!accountKnown || bfPillReportedRef.current === hub.id) return;
+    bfPillReportedRef.current = hub.id;
+    const impressionEntryId = bfPillImpressionEntryRef.current?.hubId === hub.id
+      ? bfPillImpressionEntryRef.current.entryId
+      : entryId;
+    send('surface_view', {
+      page_name: 'model_hub',
+      area: 'hub_header',
+      element: 'banner',
+      hook_id: 'model_hub_bf_pill',
+      campaign_id: BLACK_FRIDAY_CAMPAIGN,
+      entry_id: impressionEntryId,
+      ...slugField('hub_id', hub.id),
+      signed_in: signedIn,
+    });
+  }, [hub, showBfPill, accountKnown, entryId, signedIn]);
   if (!hub) return <main className="om-explore"><div className="om-discovery-page">
     <div><BackToExploreButton onClick={onExplore} /></div>
     <section><h1 className="om-title">{t('Page unavailable')}</h1><p className="om-muted">{id}</p></section>
   </div></main>;
-  const isShowcaseHub = Boolean(hub.cases && hub.cases.length > 0 && hub.videos.length === 0);
-  const availableProviders = new Set(
-    (catalog?.status.providers ?? [])
-      .filter(item => item.available && item.mediaEntitlement !== 'not-included')
-      .map(item => item.id),
-  );
+  if (hub.kind === 'game') {
+    return (
+      <FableModelHubView
+        hub={hub}
+        signedIn={signedIn}
+        bfEntryId={entryId}
+        onRotateBfEntryId={() => setEntryId(newCampaignEntryId())}
+        backLabel={backLabel}
+        onExplore={onExplore}
+        onProvider={onProvider}
+        onSettings={onSettings}
+        onUse={onUse}
+        onPlayGame={onPlayGame}
+        onBuildGame={onBuildGame}
+        onRemixGame={onRemixGame}
+      />
+    );
+  }
+  const providers = catalog?.status.providers ?? [];
   const served = (catalog?.models ?? [])
     .filter(model => hub.modelPattern.test(model.id) || hub.modelPattern.test(model.modelId) || hub.modelPattern.test(model.label))
     .sort((a, b) => {
       const aOpen = Number(isOpenDesignProvider(a.provider));
       const bOpen = Number(isOpenDesignProvider(b.provider));
       if (bOpen !== aOpen) return bOpen - aOpen;
-      const aAvail = Number(availableProviders.has(a.provider));
-      const bAvail = Number(availableProviders.has(b.provider));
+      const aAvail = Number(isModelRunnableOnProvider(a, providers));
+      const bAvail = Number(isModelRunnableOnProvider(b, providers));
       return bAvail - aAvail;
     });
   const companions = catalog?.models.filter(model => !served.includes(model) && (hub.companionPattern.test(model.id) || hub.companionPattern.test(model.modelId))) ?? [];
@@ -297,8 +350,42 @@ export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, o
   const eyebrowText = t(hub.eyebrow);
   const summaryText = t(hub.summary);
   const primaryCtaText = hub.primaryCta ? t(hub.primaryCta) : t('Open in {studio}', { studio: t('Motion Studio') });
-  const promoBadgeText = hub.promoBadge ? t(hub.promoBadge) : undefined;
-  const pricingHref = campaignPricingUrl(locale, 'openmotion_bf_banner', entryId);
+  const pricingHref = campaignPricingUrl(locale, 'opengame_model_hub_bf_pill', entryId);
+  const claimBfOffer = (event: MouseEvent<HTMLAnchorElement>) => {
+    const clickedId = entryId;
+    if (bfPillImpressionEntryRef.current?.hubId !== hub.id) {
+      bfPillImpressionEntryRef.current = { hubId: hub.id, entryId: clickedId };
+    }
+    markBfPillCheckoutReturn(clickedId);
+    event.currentTarget.href = campaignPricingUrl(locale, 'opengame_model_hub_bf_pill', clickedId);
+    routeUpgradeClick(event, 'opengame_model_hub_bf_pill', clickedId, { report: destination => track('hub_header', 'claim_offer', {
+      hookId: 'model_hub_bf_pill',
+      entryId: clickedId,
+      campaignId: BLACK_FRIDAY_CAMPAIGN,
+      destination,
+    }) });
+    window.setTimeout(() => setEntryId(newCampaignEntryId()), 0);
+  };
+  // Signed in, "View plans" opens the console plans dialog directly; before, it went to Settings › Subscription first.
+  const viewPlans = () => {
+    const entryId = newTrackingId();
+    if (!signedIn) {
+      setPendingAttribution('sign_in', 'model_hub_signin', entryId);
+      track('hub_availability', 'sign_in', { hookId: 'model_hub_signin', entryId });
+      onSettings('account');
+      return;
+    }
+    markPlansCheckoutReturn(entryId);
+    void openPlansDialogWith({ hookId: 'model_hub_upgrade', entryId, studioId: 'model_hub', modality: 'all' }).then(
+      () => track('hub_availability', 'view_plans', { hookId: 'model_hub_upgrade', entryId, destination: 'amr_plans' }),
+      () => {
+        // The local service could not open it: fall back to Settings › Subscription, as before (no plans destination).
+        track('hub_availability', 'view_plans', { hookId: 'model_hub_upgrade', entryId });
+        setPendingAttribution('subscription', 'model_hub_upgrade', entryId);
+        onSettings('subscription');
+      },
+    );
+  };
 
   const showcaseTags = Array.from(new Map(
     (hub.cases ?? []).map(item => [item.tag, t(item.tag)])
@@ -328,10 +415,8 @@ export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, o
                       className="om-hub-promo-pill"
                       href={pricingHref}
                       {...pricingLinkTargetProps()}
-                      onClick={event => {
-                        event.currentTarget.href = campaignPricingUrl(locale, 'openmotion_bf_banner', entryId);
-                        window.setTimeout(() => setEntryId(newCampaignEntryId()), 0);
-                      }}
+                      onAuxClick={event => { if (event.button === 1) claimBfOffer(event); }}
+                      onClick={claimBfOffer}
                     >
                       {promoBadgeText}
                     </a>
@@ -749,7 +834,7 @@ export function ModelHub({ id, onExplore, onProvider, onModel, onUse, onScene, o
               {/* Signed-in people are never asked to sign in again; they see what their plan needs instead. */}
               <strong><RemixIcon name="account-circle-line" size={16} />{t(signedIn ? 'Use it with your OpenDesign plan' : 'Sign in and subscribe')}</strong>
               <p>{t(signedIn ? '{model} appears here as soon as OpenDesign serves it on your plan. No API key needed.' : 'Sign in to OpenDesign with a paid plan and use {model} right away. No API key needed.', { model: hub.modelName })}</p>
-              <Button variant="ghost" className="om-button h-auto" data-primary onClick={() => { const entryId = newTrackingId(); const hookId = signedIn ? 'model_hub_upgrade' as const : 'model_hub_signin' as const; setPendingAttribution(signedIn ? 'subscription' : 'sign_in', hookId, entryId); track('hub_availability', signedIn ? 'view_plans' : 'sign_in', { hookId, entryId }); onSettings(signedIn ? 'subscription' : 'account'); }}>{t(signedIn ? 'View plans' : 'Sign in')}<RemixIcon name="arrow-right-line" size={16} /></Button>
+              <Button variant="ghost" className="om-button h-auto" data-primary onClick={viewPlans}>{t(signedIn ? 'View plans' : 'Sign in')}<RemixIcon name="arrow-right-line" size={16} /></Button>
             </div>
             <div className="om-model-hub-path">
               <strong><RemixIcon name="plug-line" size={16} />{t('Connect your own API key')}</strong>

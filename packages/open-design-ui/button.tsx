@@ -87,10 +87,36 @@ export const buttonSizes: Record<ButtonSize, string> = {
   lg: "h-ctl-lg px-4 gap-2 rounded-md text-step-13",
 };
 
+const BUTTON_CLASS_CACHE_LIMIT = 512;
+const buttonBaseClassCache = new Map<string, string>();
+const buttonMergedClassCache = new Map<string, string>();
+
+function resolvedButtonBase(variant: ButtonVariant, sizeClasses: string): string {
+  if (variant === "plain") return buttonVariants.plain;
+  const key = `${variant}\0${sizeClasses}`;
+  let cached = buttonBaseClassCache.get(key);
+  if (cached === undefined) {
+    cached = cn(buttonBase, buttonVariants[variant], sizeClasses);
+    if (buttonBaseClassCache.size >= 64) buttonBaseClassCache.clear();
+    buttonBaseClassCache.set(key, cached);
+  }
+  return cached;
+}
+
 export function buttonClasses(variant: ButtonVariant, sizeClasses: string, className?: string) {
-  return variant === "plain"
-    ? cn(buttonVariants.plain, className)
-    : cn(buttonBase, buttonVariants[variant], sizeClasses, className);
+  const base = resolvedButtonBase(variant, sizeClasses);
+  if (!className) return base;
+  const key = `${base}\0${className}`;
+  let cached = buttonMergedClassCache.get(key);
+  if (cached === undefined) {
+    cached = cn(base, className);
+    if (buttonMergedClassCache.size >= BUTTON_CLASS_CACHE_LIMIT) {
+      const oldestKey = buttonMergedClassCache.keys().next().value;
+      if (oldestKey !== undefined) buttonMergedClassCache.delete(oldestKey);
+    }
+    buttonMergedClassCache.set(key, cached);
+  }
+  return cached;
 }
 
 function Spinner() {

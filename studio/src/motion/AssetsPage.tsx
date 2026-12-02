@@ -40,22 +40,35 @@ import { isFeatureScene } from './creativeStudios';
 import { isSupportedReferenceMime, OPEN_DESIGN_MAX_REFERENCE_BYTES, prepareReferenceImage, ReferenceImageError } from './compressReferenceImage';
 import { imageModelLabel, isOpenDesignProvider } from './imageMenuModels';
 import { AssetGalleryToolbar } from './AssetGalleryToolbar';
+import '../../../packages/design-system/studio/mcp.css';
+import '../../../packages/design-system/studio/media-detail.css';
 import './assets.css';
-export function AssetsPage({ active, hasProject = false, studio, routeId, routeVersion, onAssetRoute }: { routeId?: string | null; routeVersion?: string | null; onAssetRoute?: (id: string | null, version: string | null) => void; active: boolean; hasProject?: boolean; studio?: StudioCreation }) {
+export type LibraryAssetTab = AssetKind | 'games';
+
+export function AssetsPage({ active, hasProject = false, studio, routeId, routeVersion, onAssetRoute, backLabel, onBackToSource, requestedTab, onOpenBrandKit }: { routeId?: string | null; routeVersion?: string | null; onAssetRoute?: (id: string | null, version: string | null) => void; backLabel?: string; onBackToSource?: () => void; active: boolean; hasProject?: boolean; studio?: StudioCreation; requestedTab?: { kind: LibraryAssetTab; epoch: number } | null; onOpenBrandKit?: (kitId?: string | null) => void }) {
   const { t } = useI18n(), toast = useToast();
   const initialHistory = peekCachedAssetHistory();
   const [kind, setKind] = useState<AssetKind>(studio?.destination.scene.modality ?? 'all'), [revision, setRevision] = useState(0), [creating, setCreating] = useState(Boolean(studio) && !studio?.openCreate), [picking, setPicking] = useState(false), [pickerMulti, setPickerMulti] = useState(false), [uploading, setUploading] = useState(false), [selected, setSelected] = useState<LibraryAsset>(), [versionId, setVersionId] = useState(''), [jobs, setJobs] = useState<GenerationJob[]>(() => initialHistory?.jobs ?? []), [sessionJobIds, setSessionJobIds] = useState<string[]>([]), [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
   const [draft, setDraft] = useState<AssetDraft>(() => studio?.initialDraft ?? { modality: studio?.destination.scene.modality ?? 'image', prompt: '', references: [] });
   const [draftKeyState, setDraftKeyState] = useState(studio?.draftKey);
-  if (studio?.draftKey && studio.draftKey !== draftKeyState) {
-    setDraftKeyState(studio.draftKey);
-    setDraft(studio.initialDraft ?? { modality: studio.destination.scene.modality, prompt: '', references: [] });
-  }
   const layout = studio && sceneLayout(studio.destination.scene);
   const [studioTab, setStudioTab] = useState<'guide' | 'library'>();
   const [mobileView, setMobileView] = useState<'library' | 'create'>('create');
   const [agentReferences, setAgentReferences] = useState<AssetDraft['references']>([]);
   const [mode, setMode] = useState<AssetTaskMode>('direct'), [taskIds, setTaskIds] = useState<{ direct?: string; agent?: string }>({}), [taskEpoch, setTaskEpoch] = useState(0);
+  if (studio?.draftKey && studio.draftKey !== draftKeyState) {
+    setDraftKeyState(studio.draftKey);
+    setDraft(studio.initialDraft ?? { modality: studio.destination.scene.modality, prompt: '', references: [] });
+    if (studio.destination.scene.modality !== 'audio') {
+      setStudioTab(undefined);
+      setSelected(undefined);
+      setVersionId('');
+      setCreating(Boolean(studio) && !studio.openCreate);
+      setMode('direct');
+      setTaskIds({});
+      setTaskEpoch(value => value + 1);
+    }
+  }
   const [conversations, setConversations] = useState<AssetChatSummary[]>(() => initialHistory?.conversations ?? []), [historyLoading, setHistoryLoading] = useState(() => !initialHistory), [historyError, setHistoryError] = useState<string>(), [historyRetry, setHistoryRetry] = useState(0), [selectingTask, setSelectingTask] = useState(false);
   const studioForm = studio && !selected ? studio : undefined;
   const scoped = Boolean(studio), lastStudioDraft = useRef(draft);
@@ -72,6 +85,27 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
   const browser = useAssetBrowser({ kind, revision, active, lockedSource: mediaGenerations ? 'generated' : undefined });
   // Games made in Game Studio appear in the library view only, never inside a Studio form.
   const [gamesView, setGamesView] = useState(false);
+  const lastRequestedTabEpoch = useRef(0);
+  useEffect(() => {
+    if (studio || !requestedTab || requestedTab.epoch === lastRequestedTabEpoch.current) return;
+    lastRequestedTabEpoch.current = requestedTab.epoch;
+    if (requestedTab.kind === 'games') {
+      setGamesView(true);
+      setKind(current => (current === 'trash' ? 'all' : current));
+    } else {
+      setGamesView(false);
+      setKind(requestedTab.kind);
+    }
+    if (selectedAsset.current) {
+      selectionRequest.current++;
+      assetReadRequest.current++;
+      selectedAsset.current = undefined;
+      setSelectingTask(false);
+      setSelected(undefined);
+      setVersionId('');
+      setCreating(false);
+    }
+  }, [studio, requestedTab]);
   const myGames = useMyGames(active && !studio);
   // One page view each time the library is shown; the page stays mounted while hidden. Inside a Design, Cinema or
   // Sound Studio the same page is that Studio's form, so it reports the Studio and scene instead of the library.
@@ -431,7 +465,7 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
       return t('OpenDesign does not accept this reference image format.');
     }
     if (enforceOpenDesignLimits && typeof itemVersion.bytes === 'number' && itemVersion.bytes > OPEN_DESIGN_MAX_REFERENCE_BYTES) {
-      return t('The reference image is larger than the 2 MiB OpenDesign upload limit.');
+      return t('The reference image is larger than the 30 MiB OpenDesign limit.');
     }
     return undefined;
   };
@@ -523,7 +557,7 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
       }
       if (attempted > 0) tracking.reportLibraryImport(entry, attempted, summary.uploaded);
       if (!shouldContinue()) return;
-      if (tooLargeCount > 0) onError(t('The reference image is larger than the 2 MiB OpenDesign upload limit.'));
+      if (tooLargeCount > 0) onError(t('The reference image is larger than the 30 MiB OpenDesign limit.'));
       if (unsupportedCount > 0) onError(t('OpenDesign does not accept this reference image format.'));
       if (skippedNonImage) onError(t('Choose an image file.'));
       if (truncated || hitLimit) toast.showToast(t('Reference limit reached.'), 'info');
@@ -580,7 +614,7 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
       if (gallery.current) gallery.current.scrollTo({ top: 0, behavior: 'smooth' });
       refresh(); toast.showToast(t(studio ? 'Added to Generations' : 'Generation started. Track it in Tasks.'), 'info');
     }} onError={onError} onInfo={onInfo} onClose={() => { selectionRequest.current++; setSelectingTask(false); setCreating(false); }} />;
-  const libraryToolbar = <AssetGalleryToolbar browser={browser} games={gamesView} onGames={() => { setGamesView(true); if (kind === 'trash') setKind('all'); }} onKindChange={next => {
+  const libraryToolbar = <AssetGalleryToolbar browser={browser} games={gamesView} onGames={() => { setGamesView(true); if (kind === 'trash') setKind('all'); }} onBrandKits={!studio && onOpenBrandKit ? () => onOpenBrandKit(null) : undefined} onKindChange={next => {
     if (next !== kind || gamesView) tracking.reportAssetsClick('assets_library', next === 'trash' ? 'trash_view' : 'kind_filter', { asset_kind: next });
     setGamesView(false); setKind(next);
   }} />;
@@ -614,13 +648,17 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
   };
   return <div className="om-assets-page" data-scene-layout={layout} data-creating={creating} data-previewing={Boolean(selected)} data-mobile-view={mobileView}>
     {selected ? <AssetDetailWorkspace asset={selected} versionId={versionId} active={active} uploading={uploading} saving={updatingAssets.has(selected.id)} editor={creating ? composer : undefined} taskControls={mediaGenerations || soundWorkbench ? undefined : taskMenu}
-      backLabel={soundWorkbench ? t('Audio') : undefined}
+      backLabel={soundWorkbench ? t('Audio') : backLabel}
       modelDisplayName={detailModelLabel}
       voiceName={detailVoiceName}
       durationLabel={detailDurationLabel}
       editLabel={soundWorkbench ? t('Recreate') : undefined}
       navigation={<AssetBrowserContent browser={browser} onOpen={open} compact selectedId={selected.id} />}
-      onBack={() => { tracking.reportAssetsClick('asset_detail', 'close_detail', { modality: selected.modality }); closePreview(); }} onVersion={id => { if (id !== versionId) tracking.reportAssetsClick('asset_detail', 'switch_version', { modality: selected.modality }); setVersionId(id); onAssetRoute?.(selected.id, id); }} onUpdate={changes => update(selected.id, changes)} onEdit={soundWorkbench ? editSoundAsset : edit}
+      onBack={() => {
+        tracking.reportAssetsClick('asset_detail', 'close_detail', { modality: selected.modality });
+        if (!soundWorkbench && onBackToSource) onBackToSource();
+        else closePreview();
+      }} onVersion={id => { if (id !== versionId) tracking.reportAssetsClick('asset_detail', 'switch_version', { modality: selected.modality }); setVersionId(id); onAssetRoute?.(selected.id, id); }} onUpdate={changes => update(selected.id, changes)} onEdit={soundWorkbench ? editSoundAsset : edit}
       onReference={selected.modality === 'image' ? () => { tracking.reportAssetsClick('asset_detail', 'use_as_reference', { modality: 'image' }); startDraft({ modality: 'image', prompt: '', references: [{ reference: { assetId: selected.id, versionId }, name: selected.name }] }); } : undefined}
       onFirstFrame={studio?.useAsFirstFrame && selected.modality === 'image' && version ? () => studio.useAsFirstFrame?.({ reference: { assetId: selected.id, versionId: version.id }, name: selected.name }) : undefined}
       onOpenReference={reference => { void openReference(reference); }}

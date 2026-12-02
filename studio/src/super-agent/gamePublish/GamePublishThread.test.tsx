@@ -1,69 +1,926 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it, vi } from 'vitest';
-import type { SuperAgentMessage } from '../../../../shared/super-agent';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../../i18n/I18n';
-import { GamePublishThread } from './GamePublishThread';
+import { GamePublishPanel } from './GamePublishPanel';
 import { gamePublishActions, gamePublishSessionFor, resetGamePublishStore } from './gamePublishStore';
 
-vi.mock('../../motion/superAgentHandoff', () => ({ queueSuperAgentHandoff: vi.fn() }));
+const sentEvents = vi.hoisted(() => [] as Array<{ event: string; properties: Record<string, unknown> }>);
+vi.mock('../../motion/reporting', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../motion/reporting')>();
+  return {
+    ...actual,
+    send: vi.fn((event: string, properties: Record<string, unknown>) => {
+      sentEvents.push({ event, properties });
+    }),
+  };
+});
+const handoff = vi.fn();
+vi.mock('../../motion/superAgentHandoff', () => ({ queueSuperAgentHandoff: (payload: unknown) => handoff(payload) }));
+const startBgTask = vi.fn();
+vi.mock('../backgroundSuperAgentTask', () => ({
+  startBackgroundSuperAgentTask: (...args: unknown[]) => startBgTask(...args),
+}));
+const getChat = vi.fn();
+const stopChat = vi.fn();
+const deleteChat = vi.fn();
+vi.mock('../superAgentClient', () => ({
+  SILENT_PUBLISH_CHAT_PREFIX: '__opengame_publish_bg__:',
+  trackSilentPublishChat: vi.fn(() => () => {}),
+  getSuperAgentChat: (...args: unknown[]) => getChat(...args),
+  stopSuperAgentChat: (...args: unknown[]) => stopChat(...args),
+  deleteSuperAgentChat: (...args: unknown[]) => deleteChat(...args),
+}));
+const wx = vi.hoisted(() => ({
+  state: vi.fn(),
+  listCredentials: vi.fn(),
+  saveKey: vi.fn(),
+  setAppId: vi.fn(),
+  confirm: vi.fn(),
+  confirmUpload: vi.fn(),
+  ipCheck: vi.fn(),
+  preview: vi.fn(),
+  upload: vi.fn(),
+}));
+vi.mock('./wechatClient', async importOriginal => ({
+  ...(await importOriginal<typeof import('./wechatClient')>()),
+  wechatClient: wx,
+}));
+const authMock = vi.hoisted(() => ({
+  state: 'signed-out' as 'signed-in' | 'signed-out',
+  startSignIn: vi.fn(),
+}));
+vi.mock('../../motion/AccountSettings', () => ({
+  useAccountSummary: () => ({ account: { state: authMock.state }, error: null }),
+}));
+vi.mock('./useOpenDesignPublishSignIn', () => ({
+  useOpenDesignPublishSignIn: () => ({
+    account: { state: authMock.state },
+    signedIn: authMock.state === 'signed-in',
+    authorizing: false,
+    signingIn: false,
+    startSignIn: authMock.startSignIn,
+  }),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-it('keeps Douyin steps actionable and removes instructions already delivered by the current Agent reply', async () => {
-  const artifactId = 'game:abc';
-  const chatId = 'chat-1';
-  const heading = 'Step 1 of 3 · Get a Mini Game AppID';
-  const consoleUrl = 'https://developer.open-douyin.com/console';
-  const guide = `**${heading}**\n\nRegister a game in the [developer console](${consoleUrl}) and copy its AppID.`;
-  const host = document.createElement('div');
-  document.body.append(host);
-  const root = createRoot(host);
-  const onOpenPanel = vi.fn();
-  const render = (messages: SuperAgentMessage[]) => act(async () => {
-    root.render(
-      <I18nProvider initialLocale="en">
-        <GamePublishThread chatId={chatId} messages={messages} onOpenPanel={onOpenPanel} />
-      </I18nProvider>,
-    );
+async function settle() {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
+describe('GamePublish right-panel consolidation', () => {
+  let host: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    sentEvents.length = 0;
+    resetGamePublishStore();
+    handoff.mockReset();
+    startBgTask.mockReset();
+    startBgTask.mockResolvedValue({ ok: false, reason: 'no-agent' });
+    getChat.mockReset();
+    stopChat.mockReset();
+    stopChat.mockResolvedValue({ ok: true });
+    deleteChat.mockReset();
+    deleteChat.mockResolvedValue({ ok: true });
+    for (const fn of Object.values(wx)) fn.mockReset();
+    wx.listCredentials.mockResolvedValue({ saved: [] });
+    authMock.state = 'signed-out';
+    authMock.startSignIn.mockReset();
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
   });
-  const consoleLink = () => host.querySelector(`a[href="${consoleUrl}"]`);
-  const done = () => [...host.querySelectorAll('button')].find(button => button.textContent === 'Done');
 
-  try {
-    gamePublishActions.open({ artifactId, chatId, gameId: 'abc', gameTitle: 'Slingshot' });
-    gamePublishActions.setLinkToo(artifactId, false);
-    gamePublishActions.choose(artifactId, 'douyin-minigame');
-    const requestedAt = gamePublishSessionFor(artifactId)!.guideRequestedAt!;
-    expect(requestedAt).toBeTypeOf('number');
-    const oldGuide: SuperAgentMessage = { id: 'old', role: 'assistant', status: 'completed', text: guide, createdAt: requestedAt - 1 };
-    const current: SuperAgentMessage = { id: 'current', role: 'assistant', status: 'streaming', text: guide, createdAt: requestedAt + 1 };
-    const unrelated: SuperAgentMessage = { ...current, id: 'unrelated', status: 'completed', text: 'The OpenDesign play link is ready.' };
-
-    await render([oldGuide, unrelated, current]);
-    expect(host.textContent).toContain(heading);
-    expect(host.textContent).toContain('Copy the AppID');
-    expect(consoleLink()).not.toBeNull();
-    expect(done()?.disabled).toBe(false);
-
-    await render([oldGuide, { ...current, status: 'completed', text: `**${heading}**` }]);
-    expect(host.textContent).toContain('Copy the AppID');
-
-    await render([{ ...current, status: 'completed', text: `**${heading}**\n\nRegister the mini game and copy its AppID.` }]);
-    expect(host.textContent).not.toContain(heading);
-    expect(host.textContent).not.toContain('Copy the AppID');
-    expect(consoleLink()).not.toBeNull();
-
-    await render([{ ...current, status: 'completed' }]);
-    expect(host.textContent).not.toContain(heading);
-    expect(consoleLink()).toBeNull();
-    expect(done()?.disabled).toBe(false);
-    await act(async () => { done()!.click(); });
-    expect(gamePublishSessionFor(artifactId)?.stepIndex).toBe(1);
-  } finally {
-    await act(async () => { root.unmount(); });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
     resetGamePublishStore();
     host.remove();
-  }
+  });
+
+  it('renders a single top stepper with clickable completed nodes, shows adapting state silently, and hides manual fix/bypass buttons on error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/play/index.html')) {
+        return new Response('<!DOCTYPE html><html><head><title>Farm</title></head><body><script>console.log(1)</script></body></html>', { headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+
+    gamePublishActions.open({ artifactId: 'game:farm', chatId: 'chat-1', gameId: 'farm', gameTitle: 'Farm' });
+    gamePublishActions.setLinkToo('game:farm', false);
+    gamePublishActions.choose('game:farm', 'xiaohongshu', { signedIn: false });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:farm" />
+        </I18nProvider>,
+      );
+    });
+
+    // Only one top stepper exists; zero duplicate collapsed step rows below.
+    expect(host.querySelectorAll('.om-gp-stepper-item')).toHaveLength(2);
+    expect(host.querySelector('.om-gp-accordion')).toBeNull();
+    expect(host.querySelector('.om-gp-step-row')).toBeNull();
+    expect(host.textContent).toContain('farm-xiaohongshu.zip');
+    expect(host.textContent).toContain('Download farm-xiaohongshu.zip');
+    // Technical checks and ES2017 noise must stay hidden when there are no blocking errors.
+    expect(host.textContent).not.toContain('ES2017');
+    expect(host.textContent).not.toContain('Inline scripts');
+    expect(host.textContent).not.toContain('index.html at the root');
+
+    // Advance to Step 2, verify primary external console CTA + weakened confirmation button + no "Download again".
+    await act(async () => {
+      gamePublishActions.completeStep('game:farm');
+    });
+    expect(gamePublishSessionFor('game:farm')?.stepIndex).toBe(1);
+    expect(host.querySelector('.om-gp-step-row')).toBeNull();
+    expect(host.textContent).not.toContain('Download again');
+    const primaryLink = host.querySelector('a.om-gp-primary') as HTMLAnchorElement | null;
+    expect(primaryLink?.textContent).toContain('Open Builder Hub');
+    const docLink = host.querySelector('a.om-gp-doc-link') as HTMLAnchorElement | null;
+    expect(docLink?.textContent).toContain('Mini Tool docs');
+    const submitBtn = [...host.querySelectorAll('button.om-gp-secondary')].find(btn => btn.textContent?.includes('I submitted it'));
+    expect(submitBtn).toBeTruthy();
+
+    // Click Step 1 in the top stepper to return, then jump back to Step 2 without re-downloading.
+    const step1Btn = host.querySelector('.om-gp-stepper-btn') as HTMLButtonElement | null;
+    expect(step1Btn).toBeTruthy();
+    await act(async () => step1Btn!.click());
+    expect(gamePublishSessionFor('game:farm')).toMatchObject({ stepIndex: 0, maxStepIndex: 1 });
+    expect(host.textContent).toContain('farm-xiaohongshu.zip');
+    expect(host.textContent).toContain('Continue to next step');
+    // Step 2 node in the top stepper stays unlocked and clickable so the user can jump straight back.
+    const step2Btn = host.querySelector('.om-gp-stepper-item[data-state="unlocked"] .om-gp-stepper-btn') as HTMLButtonElement | null;
+    expect(step2Btn).toBeTruthy();
+    await act(async () => step2Btn!.click());
+    expect(gamePublishSessionFor('game:farm')?.stepIndex).toBe(1);
+    // Return to Step 1 for the adapting/error test below.
+    await act(async () => {
+      gamePublishActions.editStep('game:farm', 0);
+    });
+
+    // While silent auto-adaptation is running, render calm adapting state with no manual fix buttons.
+    let resolveBg!: (value: unknown) => void;
+    startBgTask.mockImplementationOnce(() => new Promise(resolve => { resolveBg = resolve; }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/play/index.html')) {
+        return new Response('<!DOCTYPE html><html><head><script src="https://cdn.example.com/app.js"></script></head><body></body></html>', { headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+    let buildPromise!: Promise<void>;
+    await act(async () => {
+      buildPromise = gamePublishActions.buildPackage('game:farm');
+      for (let i = 0; i < 40; i += 1) {
+        if (gamePublishSessionFor('game:farm')?.package?.state === 'adapting') break;
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    });
+    expect(host.textContent).toContain('Adapting for Xiaohongshu Mini Tool…');
+    expect(host.textContent).not.toContain('Let Agent fix');
+    expect(host.textContent).not.toContain('Download anyway');
+
+    // Once auto-adapt fails/unavailable, surface plain guidance + Try again ONLY (no manual fix/bypass buttons).
+    await act(async () => {
+      resolveBg({ ok: false, reason: 'no-agent' });
+      await buildPromise;
+    });
+    expect(host.textContent).toContain('1 issue(s) need fixing before upload');
+    expect(host.textContent).toContain('cdn.example.com');
+    expect(host.textContent).toContain('Move external scripts, fonts, or images into local game files');
+    expect(host.textContent).toContain('Try again');
+    expect(host.textContent).not.toContain('Let Agent fix');
+    expect(host.textContent).not.toContain('Rebuild');
+    expect(host.textContent).not.toContain('Download anyway');
+    expect(handoff).not.toHaveBeenCalled();
+  });
+
+  it('completes Douyin Mini Game directly inside the right-hand panel without touching the Agent', async () => {
+    gamePublishActions.open({ artifactId: 'game:dy', chatId: 'chat-1', gameId: 'dy', gameTitle: 'Runner' });
+    gamePublishActions.setLinkToo('game:dy', false);
+    gamePublishActions.choose('game:dy', 'douyin-minigame', { signedIn: false });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:dy" />
+        </I18nProvider>,
+      );
+    });
+
+    expect(handoff).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Get a Mini Game AppID');
+    expect(host.querySelector('.om-gp-step-actions-row a.om-gp-primary')?.textContent).toContain('Open Douyin developer console');
+    const nextBtn = [...host.querySelectorAll('.om-gp-step-actions-row button.om-gp-secondary')].find(btn => btn.textContent === 'Next step');
+    expect(nextBtn).toBeTruthy();
+    await act(async () => nextBtn!.click());
+    expect(gamePublishSessionFor('game:dy')?.stepIndex).toBe(1);
+    expect(host.textContent).toContain('Create the project in Douyin DevTools and upload');
+    expect(handoff).not.toHaveBeenCalled();
+  });
+
+  it('asks before the TapTap tile starts the Agent, and sends nothing when the user only wants the steps', async () => {
+    gamePublishActions.open({ artifactId: 'game:tap', chatId: 'chat-1', gameId: 'tap', gameTitle: 'Runner' });
+    gamePublishActions.setLinkToo('game:tap', false);
+    gamePublishActions.choose('game:tap', 'taptap', { signedIn: false });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:tap" />
+        </I18nProvider>,
+      );
+    });
+    const button = (label: string) => [...host.querySelectorAll('button')].find(btn => btn.textContent?.trim() === label);
+
+    // Choosing the tile opens the confirmation card; the conversation is untouched.
+    const offer = host.querySelector('[data-testid="game-publish-agent-offer"]');
+    expect(offer?.textContent).toContain('Let the Agent publish this to TapTap?');
+    expect(offer?.textContent).toContain('Publish “Runner” to TapTap');
+    expect(offer?.querySelectorAll('ol li')).toHaveLength(3);
+    expect(host.querySelectorAll('.om-gp-stepper-item')).toHaveLength(5);
+    expect(handoff).not.toHaveBeenCalled();
+
+    // "Just show me the steps": the first step shows and nothing is sent.
+    await act(async () => button('Just show me the steps')!.click());
+    expect(host.querySelector('[data-testid="game-publish-agent-offer"]')).toBeNull();
+    expect(host.querySelector('.om-gp-step-card')).toBeTruthy();
+    expect(handoff).not.toHaveBeenCalled();
+
+    // The offer stays one click away, and only confirming it starts the Agent.
+    await act(async () => button('Let the Agent publish it for me')!.click());
+    expect(handoff).not.toHaveBeenCalled();
+    await act(async () => button('Start with the Agent')!.click());
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'Publish “Runner” to TapTap', existingChatId: 'chat-1', autoSend: true }));
+    expect(host.querySelector('[data-testid="game-publish-agent-offer"]')).toBeNull();
+    expect(button('Let the Agent publish it for me')).toBeUndefined();
+  });
+
+  it('runs WeChat Mini Game as a 3-step workflow inside the right-hand panel without polluting the conversation', async () => {
+    const blockedStatus = {
+      gameId: 'wx-game',
+      appid: 'wx0123456789abcdef',
+      hasKey: true,
+      keyRejected: false,
+      project: { exists: false, hasGameJs: false, hasGameJson: false, totalBytes: 0, mainPackageLimitBytes: 4194304, portReady: false },
+      steps: [
+        { key: 'account', status: 'done', later: false },
+        { key: 'appid', status: 'done', later: false },
+        { key: 'key', status: 'done', later: false },
+        { key: 'ip', status: 'todo', later: false },
+        { key: 'port', status: 'todo', later: false },
+        { key: 'preview', status: 'todo', later: false },
+        { key: 'upload', status: 'todo', later: false },
+        { key: 'testers', status: 'todo', later: false },
+        { key: 'category', status: 'todo', later: true },
+        { key: 'review', status: 'todo', later: true },
+        { key: 'filing', status: 'todo', later: true },
+        { key: 'release', status: 'todo', later: true },
+      ],
+      current: 'ip',
+      ipCheck: { allowed: false, ip: '203.0.113.9', checkedAt: 'now' },
+      preview: null,
+      upload: null,
+      uploadedVersion: null,
+      nextVersion: '1.0.0',
+    };
+    const readyStatus = {
+      ...blockedStatus,
+      project: { exists: true, hasGameJs: true, hasGameJson: true, totalBytes: 512000, mainPackageLimitBytes: 4194304, portReady: true },
+      steps: blockedStatus.steps.map(step => (['ip', 'port'].includes(step.key) ? { ...step, status: 'done' } : step)),
+      current: 'preview',
+      ipCheck: { allowed: true, checkedAt: 'now' },
+    };
+    wx.state.mockResolvedValueOnce(blockedStatus).mockResolvedValue(readyStatus);
+
+    gamePublishActions.open({ artifactId: 'game:wx', chatId: 'chat-1', gameId: 'wx-game', gameTitle: 'Goose' });
+    gamePublishActions.setLinkToo('game:wx', false);
+    gamePublishActions.choose('game:wx', 'wechat', { signedIn: false });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:wx" />
+        </I18nProvider>,
+      );
+    });
+
+    // WeChat stays inside the right-hand panel as a 3-step stepper without touching the Agent.
+    expect(handoff).not.toHaveBeenCalled();
+    expect(host.querySelectorAll('.om-gp-stepper-item')).toHaveLength(3);
+    expect(host.textContent).toContain('Configure WeChat Mini Game');
+    expect(host.textContent).toContain('203.0.113.9');
+    expect(host.textContent).toContain('Copy IP');
+    expect(host.textContent).toContain('I added it, check again');
+
+    // Once setup and porting are complete, Step 3 unlocks with Preview code on the left and Upload on the right.
+    await act(async () => {
+      await gamePublishActions.refreshWechat('game:wx');
+      gamePublishActions.setWechatStep('game:wx', 2);
+    });
+    expect(host.textContent).toContain('Preview & upload');
+    const step3Buttons = [...host.querySelectorAll('.om-gp-step-actions-row button')];
+    expect(step3Buttons).toHaveLength(2);
+    expect(step3Buttons[0]?.className).toContain('om-gp-secondary');
+    expect(step3Buttons[0]?.textContent).toContain('Create the preview code');
+    expect(step3Buttons[1]?.className).toContain('om-gp-primary');
+    expect(step3Buttons[1]?.textContent).toContain('Upload version 1.0.0');
+  });
+
+  it('lets users upload the WeChat .key file before entering AppID, auto-fills AppID from filename, and advances on Next step', async () => {
+    const baseSteps = (done: string[]) => [
+      'account', 'appid', 'key', 'ip', 'port', 'preview', 'upload', 'testers', 'category', 'review', 'filing', 'release',
+    ].map(key => ({
+      key,
+      status: done.includes(key) ? 'done' : 'todo',
+      later: ['category', 'review', 'filing', 'release'].includes(key),
+    }));
+    const emptyStatus = {
+      gameId: 'wx-fresh',
+      appid: null,
+      hasKey: false,
+      keyRejected: false,
+      project: { exists: false, hasGameJs: false, hasGameJson: false, totalBytes: 0, mainPackageLimitBytes: 4194304, portReady: false },
+      steps: baseSteps([]),
+      current: 'account',
+      ipCheck: null,
+      preview: null,
+      upload: null,
+      uploadedVersion: null,
+      nextVersion: '1.0.0',
+    };
+    const savedStatus = {
+      ...emptyStatus,
+      appid: 'wxabcdef0123456789',
+      hasKey: true,
+      steps: baseSteps(['account', 'appid', 'key']),
+      current: 'ip',
+    };
+    const ipOkStatus = {
+      ...savedStatus,
+      steps: baseSteps(['account', 'appid', 'key', 'ip']),
+      current: 'port',
+      ipCheck: { allowed: true, checkedAt: 'now' },
+    };
+
+    wx.state.mockResolvedValueOnce(emptyStatus).mockResolvedValue(savedStatus);
+    wx.setAppId.mockResolvedValue({ ...emptyStatus, appid: 'wxabcdef0123456789' });
+    wx.saveKey.mockResolvedValue({ appid: 'wxabcdef0123456789', hasKey: true, savedAt: 'now' });
+    wx.ipCheck.mockResolvedValue(ipOkStatus);
+
+    gamePublishActions.open({ artifactId: 'game:wx-fresh', chatId: 'chat-1', gameId: 'wx-fresh', gameTitle: 'Goose' });
+    gamePublishActions.setLinkToo('game:wx-fresh', false);
+    gamePublishActions.choose('game:wx-fresh', 'wechat', { signedIn: false });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:wx-fresh" />
+        </I18nProvider>,
+      );
+    });
+
+    // Open WeChat console sits at the top as the primary CTA before AppID/key fields; Next step is visible and disabled at the bottom.
+    const consoleTop = host.querySelector('.om-gp-wx-console a.om-gp-primary') as HTMLAnchorElement | null;
+    expect(consoleTop?.textContent).toContain('Open WeChat console');
+    const cardText = host.querySelector('.om-gp-step-card')?.textContent ?? '';
+    expect(cardText.indexOf('Open WeChat console')).toBeLessThan(cardText.indexOf('AppID'));
+    expect(cardText.indexOf('Upload key')).toBeLessThan(cardText.indexOf('Next step'));
+
+    // Key picker is enabled before AppID is entered; Next step stays disabled until AppID and key are both ready.
+    const chooseKeyBtn = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('Choose the .key file')) as HTMLButtonElement | undefined;
+    expect(chooseKeyBtn).toBeTruthy();
+    expect(chooseKeyBtn!.disabled).toBe(false);
+    const nextSecondary = [...host.querySelectorAll('button.om-gp-secondary')].find(btn => btn.textContent?.trim() === 'Next step') as HTMLButtonElement | undefined;
+    expect(nextSecondary).toBeTruthy();
+    expect(nextSecondary!.disabled).toBe(true);
+
+    // Upload a standard WeChat key file first: AppID auto-fills from filename and Next step becomes the primary action.
+    const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const keyFile = new File(['-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n'], 'private.wxabcdef0123456789.key', { type: 'text/plain' });
+    Object.defineProperty(fileInput, 'files', { value: [keyFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+    });
+
+    expect(wx.setAppId).toHaveBeenCalledWith('wx-fresh', 'wxabcdef0123456789');
+    expect(wx.saveKey).toHaveBeenCalledWith('wxabcdef0123456789', expect.stringContaining('PRIVATE KEY'));
+    const appidInput = host.querySelector('input.om-gp-input') as HTMLInputElement;
+    expect(appidInput.value).toBe('wxabcdef0123456789');
+    expect(host.querySelector('.om-gp-wx-console a.om-gp-secondary')).toBeTruthy();
+
+    const nextPrimary = host.querySelector('button.om-gp-primary') as HTMLButtonElement | null;
+    expect(nextPrimary?.textContent).toContain('Next step');
+    expect(nextPrimary?.disabled).toBe(false);
+
+    await act(async () => {
+      nextPrimary!.click();
+      await settle();
+    });
+    expect(wx.ipCheck).toHaveBeenCalledWith('wx-fresh');
+    expect(gamePublishSessionFor('game:wx-fresh')?.wechat?.selectedStep).toBe(1);
+    expect(host.textContent).toContain('Port to Mini Game');
+  });
+
+  it('keeps a renamed .key file selected until the user enters AppID and clicks Next step', async () => {
+    const baseSteps = (done: string[]) => [
+      'account', 'appid', 'key', 'ip', 'port', 'preview', 'upload', 'testers', 'category', 'review', 'filing', 'release',
+    ].map(key => ({
+      key,
+      status: done.includes(key) ? 'done' : 'todo',
+      later: ['category', 'review', 'filing', 'release'].includes(key),
+    }));
+    const emptyStatus = {
+      gameId: 'wx-renamed',
+      appid: null,
+      hasKey: false,
+      keyRejected: false,
+      project: { exists: false, hasGameJs: false, hasGameJson: false, totalBytes: 0, mainPackageLimitBytes: 4194304, portReady: false },
+      steps: baseSteps([]),
+      current: 'account',
+      ipCheck: null,
+      preview: null,
+      upload: null,
+      uploadedVersion: null,
+      nextVersion: '1.0.0',
+    };
+    const savedStatus = {
+      ...emptyStatus,
+      appid: 'wx1122334455667788',
+      hasKey: true,
+      steps: baseSteps(['account', 'appid', 'key']),
+      current: 'ip',
+    };
+    const ipOkStatus = {
+      ...savedStatus,
+      steps: baseSteps(['account', 'appid', 'key', 'ip']),
+      current: 'port',
+      ipCheck: { allowed: true, checkedAt: 'now' },
+    };
+
+    wx.state.mockResolvedValueOnce(emptyStatus).mockResolvedValue(savedStatus);
+    wx.setAppId.mockResolvedValue({ ...emptyStatus, appid: 'wx1122334455667788' });
+    wx.saveKey.mockResolvedValue({ appid: 'wx1122334455667788', hasKey: true, savedAt: 'now' });
+    wx.ipCheck.mockResolvedValue(ipOkStatus);
+
+    gamePublishActions.open({ artifactId: 'game:wx-renamed', chatId: 'chat-1', gameId: 'wx-renamed', gameTitle: 'Goose' });
+    gamePublishActions.setLinkToo('game:wx-renamed', false);
+    gamePublishActions.choose('game:wx-renamed', 'wechat', { signedIn: false });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:wx-renamed" />
+        </I18nProvider>,
+      );
+    });
+
+    // Pick a renamed key file before filling AppID: stays selected without calling saveKey yet.
+    const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const keyFile = new File(['-----BEGIN RSA PRIVATE KEY-----\nxyz\n-----END RSA PRIVATE KEY-----\n'], 'my-upload.key', { type: 'text/plain' });
+    Object.defineProperty(fileInput, 'files', { value: [keyFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+    });
+    expect(wx.saveKey).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Selected my-upload.key');
+
+    // Now type AppID: Next step becomes enabled primary button and saves AppID + pending key + checks IP.
+    const appidInput = host.querySelector('input.om-gp-input') as HTMLInputElement;
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      nativeSetter.call(appidInput, 'wx1122334455667788');
+      appidInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const nextPrimary = host.querySelector('button.om-gp-primary') as HTMLButtonElement | null;
+    expect(nextPrimary?.textContent).toContain('Next step');
+    expect(nextPrimary?.disabled).toBe(false);
+
+    await act(async () => {
+      nextPrimary!.click();
+      await settle();
+    });
+    expect(wx.setAppId).toHaveBeenCalledWith('wx-renamed', 'wx1122334455667788');
+    expect(wx.saveKey).toHaveBeenCalledWith('wx1122334455667788', expect.stringContaining('PRIVATE KEY'));
+    expect(wx.ipCheck).toHaveBeenCalledWith('wx-renamed');
+    expect(gamePublishSessionFor('game:wx-renamed')?.wechat?.selectedStep).toBe(1);
+  });
+
+  it('shows ETA while WeChat porting runs and reports specific failure reasons with a Try again button', async () => {
+    const baseSteps = [
+      'account', 'appid', 'key', 'ip', 'port', 'preview', 'upload', 'testers', 'category', 'review', 'filing', 'release',
+    ].map(key => ({
+      key,
+      status: ['account', 'appid', 'key', 'ip'].includes(key) ? 'done' : 'todo',
+      later: ['category', 'review', 'filing', 'release'].includes(key),
+    }));
+    const oversizedStatus = {
+      gameId: 'wx-big',
+      appid: 'wx1122334455667788',
+      hasKey: true,
+      keyRejected: false,
+      project: { exists: true, hasGameJs: true, hasGameJson: true, totalBytes: 6 * 1024 * 1024, mainPackageLimitBytes: 4 * 1024 * 1024, portReady: false },
+      steps: baseSteps,
+      current: 'port',
+      ipCheck: { allowed: true, checkedAt: 'now' },
+      preview: null,
+      upload: null,
+      uploadedVersion: null,
+      nextVersion: '1.0.0',
+    };
+    wx.state.mockResolvedValue(oversizedStatus);
+
+    let resolveRound1!: (value: unknown) => void;
+    let resolveRound2!: (value: unknown) => void;
+    startBgTask
+      .mockImplementationOnce(() => new Promise(resolve => { resolveRound1 = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveRound2 = resolve; }))
+      .mockResolvedValueOnce({ ok: true, chat: { id: 'temp-port-3', state: 'idle' } });
+
+    gamePublishActions.open({ artifactId: 'game:wx-big', chatId: 'chat-1', gameId: 'wx-big', gameTitle: 'BigGame' });
+    gamePublishActions.setLinkToo('game:wx-big', false);
+    gamePublishActions.choose('game:wx-big', 'wechat', { signedIn: false });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:wx-big" />
+        </I18nProvider>,
+      );
+    });
+
+    // Click Port to Mini Game and verify the waiting card shows Est. 1–5 min + uses hidden background chat prefix.
+    const portBtn = host.querySelector('.om-gp-step-actions button.om-gp-primary') as HTMLButtonElement;
+    let portPromise!: Promise<boolean>;
+    await act(async () => {
+      portPromise = gamePublishActions.portWechatGame('game:wx-big');
+      await Promise.resolve();
+    });
+    expect(portBtn).toBeTruthy();
+    expect(host.textContent).toContain('The Agent is porting the game');
+    expect(host.textContent).toContain('Est. 1–5 min');
+    expect(startBgTask).toHaveBeenCalledWith(expect.objectContaining({
+      title: '__opengame_publish_bg__:wechat-port:wx-big',
+      hiddenInstructions: expect.stringContaining('## Port a web game to a WeChat Mini Game'),
+    }));
+    const firstPortPrompt = String(startBgTask.mock.calls[0]?.[0]?.hiddenInstructions ?? '');
+    expect(firstPortPrompt).not.toContain('One step per message');
+    expect(firstPortPrompt).not.toContain('Choose the .key file');
+
+    // Round 1 ends still oversized: automatically starts round 2 without user clicking Retry.
+    await act(async () => {
+      resolveRound1({ ok: true, chat: { id: 'temp-port-1', state: 'idle' } });
+      await settle();
+    });
+    expect(startBgTask).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain('Main package is 6.00 MB (limit 4.00 MB) — automatically compressing and trimming assets…');
+
+    // Rounds 2 & 3 still stay oversized (project hard blocker): primary CTA is Ask Agent to help fix, with no Try again button.
+    await act(async () => {
+      resolveRound2({ ok: true, chat: { id: 'temp-port-2', state: 'idle' } });
+      await portPromise;
+      await settle();
+    });
+    expect(startBgTask).toHaveBeenCalledTimes(3);
+    expect(host.textContent).toContain('Porting failed');
+    expect(host.textContent).toContain('Main package size is 6.00 MB, exceeding WeChat’s 4.00 MB limit.');
+    const helpPrimary = host.querySelector('.om-gp-step-actions button.om-gp-primary') as HTMLButtonElement | null;
+    expect(helpPrimary?.textContent).toContain('Ask Agent to help fix');
+    expect(host.textContent).not.toContain('Try again');
+    await act(async () => helpPrimary!.click());
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({
+      existingChatId: 'chat-1',
+      autoSend: true,
+      hiddenInstructions: expect.stringContaining('6.00 MB'),
+    }));
+
+    // Transient / environment error (e.g. no local Agent) keeps Try again as primary CTA instead of Ask Agent to help fix.
+    startBgTask.mockResolvedValueOnce({ ok: false, reason: 'no-agent' });
+    await act(async () => {
+      await gamePublishActions.portWechatGame('game:wx-big');
+      await settle();
+    });
+    expect(host.querySelector('.om-gp-step-actions button.om-gp-primary')?.textContent).toContain('Try again');
+    expect(host.textContent).not.toContain('Ask Agent to help fix');
+
+    // Starting porting again exposes Cancel, which stops and deletes the hidden background task immediately.
+    startBgTask.mockResolvedValueOnce({ ok: true, chat: { id: 'temp-port-cancel', state: 'running' } });
+    let cancelledRun!: Promise<boolean>;
+    await act(async () => {
+      cancelledRun = gamePublishActions.portWechatGame('game:wx-big');
+      await settle();
+    });
+    const cancelBtn = host.querySelector('button.om-gp-adapting-cancel') as HTMLButtonElement | null;
+    expect(cancelBtn?.textContent?.trim()).toBe('Cancel');
+    await act(async () => {
+      cancelBtn!.click();
+      await cancelledRun;
+      await settle();
+    });
+    expect(stopChat).toHaveBeenCalledWith('temp-port-cancel');
+    expect(deleteChat).toHaveBeenCalledWith('temp-port-cancel');
+    expect(gamePublishSessionFor('game:wx-big')?.wechat?.busyAction).toBeUndefined();
+  });
+
+  it('renders a single live play-stats surface and routes share CTA cleanly for stopped and signed-out states', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/web-publish/game/') && method === 'GET') {
+        return new Response(JSON.stringify({
+          targetKind: 'game',
+          targetId: 'stats-game',
+          projectId: 'stats-game',
+          title: 'Neon Runner',
+          accountSignedIn: true,
+          accountState: 'signed-in',
+          freshness: 'fresh',
+          fileCount: 2,
+          totalBytes: 1024,
+          bundledAssetCount: 0,
+          entryPath: 'index.html',
+          publications: [],
+          deployments: [],
+          active: {
+            schemaVersion: 1,
+            targetKind: 'game',
+            targetId: 'stats-game',
+            cloudProjectId: 'cp-1',
+            projectId: 'stats-game',
+            filePath: 'index.html',
+            entryPath: 'index.html',
+            name: 'Neon Runner',
+            workspaceId: 'ws-1',
+            ownerMemberId: 'm-1',
+            resourceId: 'res-1',
+            sourceFileId: 'sf-1',
+            sourceKey: 'sk-1',
+            slug: 'slug-1',
+            version: 1,
+            versionId: 'v-1',
+            status: 'published',
+            url: 'https://open-design.app/artifact/cp-1/slug-1?kind=game',
+            publishedAt: Date.now(),
+            updatedAt: Date.now(),
+            fileCount: 2,
+            totalBytes: 1024,
+            contentFingerprint: 'fp-1',
+            sourceRevision: '1',
+            stats: {
+              plays: 42,
+              uniquePlayers: 19,
+              last7dPlays: 12,
+              last7dUniquePlayers: 8,
+              avgDurationSec: 95,
+              mobileRatio: 0.5,
+              errorCount: 0,
+              lastPlayedAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+            statsFetchedAt: Date.now(),
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/web-publish/game/') && method === 'POST') {
+        return new Response(JSON.stringify({
+          ok: true,
+          updated: true,
+          url: 'https://open-design.app/artifact/cp-1/slug-1?kind=game',
+          publication: { status: 'published', url: 'https://open-design.app/artifact/cp-1/slug-1?kind=game' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('missing', { status: 404, statusText: method });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Live published state: GameShareStatsCard is the single stats surface (no duplicate WebPublishStatsStrip).
+    authMock.state = 'signed-in';
+    gamePublishActions.open({
+      artifactId: 'game:stats-game',
+      chatId: 'chat-1',
+      gameId: 'stats-game',
+      gameTitle: 'Neon Runner',
+      link: { targetId: 'stats-game', title: 'Neon Runner' },
+    });
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:stats-game" />
+        </I18nProvider>,
+      );
+      await settle();
+    });
+    expect(host.querySelectorAll('[data-testid="game-share-stats-card"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="web-publish-stats"]')).toBeNull();
+    expect(host.querySelector('[data-testid="web-publish-stats-empty"]')).toBeNull();
+    expect(host.querySelector('[data-testid="game-share-kpi-plays"]')?.textContent).toContain('42');
+    // Opening the panel performs a single status read for the card rather than duplicate reads in OpenDesignChoice.
+    expect(fetchMock.mock.calls.filter(([u, init]) => String(u).includes('/web-publish/game/') && (init?.method ?? 'GET').toUpperCase() === 'GET')).toHaveLength(1);
+    expect(host.textContent).toContain('Live on OpenDesign');
+
+    // 2. Stopped share with onOpenShare provided: clicking CTA delegates to onOpenShare (Share popover) instead of firing publish.
+    const onOpenShare = vi.fn();
+    const stoppedStatus = {
+      targetKind: 'game' as const,
+      targetId: 'stats-game',
+      projectId: 'stats-game',
+      title: 'Neon Runner',
+      accountSignedIn: true,
+      accountState: 'signed-in' as const,
+      freshness: 'fresh' as const,
+      fileCount: 2,
+      totalBytes: 1024,
+      bundledAssetCount: 0,
+      entryPath: 'index.html',
+      publications: [],
+      deployments: [],
+      active: {
+        schemaVersion: 1 as const,
+        targetKind: 'game' as const,
+        targetId: 'stats-game',
+        cloudProjectId: 'cp-1',
+        projectId: 'stats-game',
+        filePath: 'index.html',
+        entryPath: 'index.html',
+        name: 'Neon Runner',
+        workspaceId: 'ws-1',
+        ownerMemberId: 'm-1',
+        resourceId: 'res-1',
+        sourceFileId: 'sf-1',
+        sourceKey: 'sk-1',
+        slug: 'slug-1',
+        version: 1,
+        versionId: 'v-1',
+        status: 'stopped' as const,
+        url: 'https://open-design.app/artifact/cp-1/slug-1?kind=game',
+        publishedAt: Date.now(),
+        updatedAt: Date.now(),
+        fileCount: 2,
+        totalBytes: 1024,
+        contentFingerprint: 'fp-1',
+        sourceRevision: '1',
+      },
+    };
+    fetchMock.mockClear();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel
+            artifactId="game:stats-game"
+            shareStatus={stoppedStatus}
+            onShareStatusChange={vi.fn()}
+            onOpenShare={onOpenShare}
+          />
+        </I18nProvider>,
+      );
+      await settle();
+    });
+    const stoppedCard = host.querySelector('[data-testid="game-share-stats-card"]') as HTMLElement;
+    expect(stoppedCard?.getAttribute('data-state')).toBe('stopped');
+    expect(stoppedCard?.textContent).toContain('Resume existing link');
+    // Stopped shares must not be labeled as live in OpenDesignChoice.
+    expect(host.textContent).not.toContain('Live on OpenDesign');
+    const openShareCta = stoppedCard.querySelector('button.om-game-share-card-cta') as HTMLButtonElement;
+    expect(openShareCta).toBeTruthy();
+    await act(async () => openShareCta.click());
+    expect(onOpenShare).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/web-publish/game/') && (init?.method ?? 'GET').toUpperCase() === 'POST')).toBe(false);
+
+    // 3. Standalone stopped share without onOpenShare: resumes with deployMode: 'resume' rather than 'publish'.
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel
+            artifactId="game:stats-game"
+            shareStatus={stoppedStatus}
+            onShareStatusChange={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+      await settle();
+    });
+    const resumeCta = host.querySelector('[data-testid="game-share-stats-card"] button.om-game-share-card-cta') as HTMLButtonElement;
+    await act(async () => {
+      resumeCta.click();
+      await settle();
+    });
+    const publishCall = fetchMock.mock.calls.find(([u, init]) => String(u).includes('/web-publish/game/') && (init?.method ?? 'GET').toUpperCase() === 'POST');
+    expect(publishCall).toBeTruthy();
+    expect(JSON.parse(String(publishCall?.[1]?.body))).toMatchObject({ deployMode: 'resume' });
+
+    // 4. Standalone signed-out state without onOpenShare: triggers sign-in flow instead of failing publish.
+    authMock.state = 'signed-out';
+    authMock.startSignIn.mockClear();
+    fetchMock.mockClear();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel
+            artifactId="game:stats-game"
+            shareStatus={{ ...stoppedStatus, accountSignedIn: false, accountState: 'signed-out', active: null }}
+            onShareStatusChange={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+      await settle();
+    });
+    const signInCta = host.querySelector('[data-testid="game-share-stats-card"] button.om-game-share-card-cta') as HTMLButtonElement;
+    await act(async () => signInCta.click());
+    expect(authMock.startSignIn).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/web-publish/game/') && (init?.method ?? 'GET').toUpperCase() === 'POST')).toBe(false);
+  });
+
+  it('passes resolved accountState to copy_link events from PlatformStepControls and CompactLink', async () => {
+    const shareUrl = 'https://open-design.app/artifact/p1/tg-slug?kind=game';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/web-publish/game/') && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+        return new Response(JSON.stringify({ url: shareUrl, updated: true, publication: { status: 'published', url: shareUrl } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        targetKind: 'game',
+        targetId: 'tg-game',
+        projectId: 'tg-game',
+        accountSignedIn: true,
+        accountState: 'signed-in',
+        freshness: 'fresh',
+        fileCount: 2,
+        totalBytes: 1024,
+        bundledAssetCount: 0,
+        publications: [],
+        deployments: [],
+        active: null,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+
+    authMock.state = 'signed-in';
+    gamePublishActions.open({
+      artifactId: 'game:tg',
+      chatId: 'chat-1',
+      gameId: 'tg-game',
+      gameTitle: 'TG Runner',
+      link: { targetId: 'tg-game', filePath: 'index.html', title: 'TG Runner' },
+    });
+    gamePublishActions.choose('game:tg', 'telegram', { signedIn: true });
+    await settle();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLocale="en">
+          <GamePublishPanel artifactId="game:tg" />
+        </I18nProvider>,
+      );
+      await settle();
+    });
+
+    // Step 1 renders CompactLink inside LinkStepBody.
+    const step1Copy = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('Copy link')) as HTMLButtonElement | undefined;
+    expect(step1Copy).toBeTruthy();
+    await act(async () => {
+      step1Copy!.click();
+      await settle();
+    });
+
+    // Advance to Step 2 where ActiveStepCard renders the reusable Telegram Copy link button.
+    await act(async () => {
+      gamePublishActions.completeStep('game:tg');
+      await settle();
+    });
+    const step2Copy = host.querySelector('button.om-gp-help-btn') as HTMLButtonElement | null;
+    expect(step2Copy?.textContent).toContain('Copy link');
+    await act(async () => {
+      step2Copy!.click();
+      await settle();
+    });
+
+    const copyEvents = sentEvents.filter(entry => entry.event === 'web_publish_result' && entry.properties.action === 'copy_link');
+    expect(copyEvents).toHaveLength(2);
+    for (const entry of copyEvents) {
+      expect(entry.properties).toMatchObject({
+        publish_target: 'game',
+        action: 'copy_link',
+        outcome: 'success',
+        copied: true,
+        account_state: 'signed_in',
+        is_guest: false,
+      });
+    }
+  });
 });

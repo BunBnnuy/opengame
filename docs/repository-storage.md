@@ -17,7 +17,69 @@ npm run build:studio
 npm start
 ```
 
-`--depth 1` avoids downloading old history. Omit it when you need the history, or run `git fetch --unshallow` later. A full clone still downloads large ordinary Git objects from old commits. Game Studio keeps catalog metadata, covers, editable source and Tidebreaker in ordinary Git. Other game templates store binary assets in LFS. Playing or remixing a template fetches its assets into the checkout. For manual offline preparation use `git lfs pull --include="templates/games/<game-id>/**" --exclude=""`.
+`--depth 1` avoids downloading old history. Omit it when you need the history, or run `git fetch --unshallow` later. A full clone still downloads large ordinary Git objects from old commits. Game Studio keeps catalog metadata (`game.json`), covers (`cover.webp`), Tidebreaker, and the featured in-repo showcase templates in ordinary Git, while the bulk game catalog is pinned by SHA-256 in `templates/game-downloads.json` and downloaded on demand from immutable public R2 bundles (`https://releases.open-design.ai/open-game/games/objects/<sha256>.zip`) into the workspace cache. Remaining in-repo templates with binary assets in Git LFS hydrate on demand when played or remixed (or manually via `git lfs pull --include="templates/games/<game-id>/**" --exclude=""`).
+
+To run the local Game Studio against the published Prism game directory, set `OPENGAME_PRISM_ENV=dev` or `prod` and set `OPENGAME_PRISM_INTERNAL_ORIGIN` to the internal Prism HTTPS origin before starting the server. The server checks the selected environment for a new publication on catalog or template access at most once a minute. It verifies and caches the exact archives referenced by the published cards in the local workspace. The corporate network is required for a cold source download. After a successful refresh, the cache retires superseded publications last used over an hour ago. It keeps archive objects referenced by either environment. Workspace games and Remix copies use normal local storage. To prepare a snapshot separately, run `node scripts/sync-prism-game-templates.ts dev /path/to/cache` and set `OPENGAME_PRISM_TEMPLATE_DIR` to the returned templates directory. Use a separate cache directory for a snapshot you want to keep pinned.
+
+### Contribute a hosted game without Prism access
+
+Use the Node version pinned in CI. A normal checkout reads the repository catalog and downloads games from the public release CDN. For a game with source in `templates/games/<id>/`, edit that source directly. For a card-only game, open its verified R2 bundle in a separate directory:
+
+```sh
+node scripts/game-template-edits.ts open 3d-mahjong ../game-work
+OPENGAME_PRISM_TEMPLATE_DIR="$PWD/../game-work" npm run dev
+```
+
+Edit the files in `../game-work/3d-mahjong/` and refresh the preview. To contribute the change, close the preview, then run:
+
+```sh
+node scripts/game-template-edits.ts save 3d-mahjong ../game-work
+git diff --stat
+git status --short
+```
+
+Include the changed source under `templates/game-edits/<id>/`, the download index, and any changed card or cover in your PR. The edit stores the original public bundle digest, changed files and deletions. Unchanged artwork stays in R2. Reviewers can run the same `open` command against the PR using a fresh directory even before its new bundle has been published. Do not commit the expanded working directory. Each changed file in a hosted edit must fit the 1 MiB ordinary Git limit. Unchanged files can be larger. Larger replacements require a maintainer to publish a new base bundle before updating the pin. A merged edit pin becomes available on the public CDN when the main publisher finishes. If publication fails, rerun the publisher for that commit after correcting the failure; the prior object remains available by its original digest.
+
+### Deliver a GitHub template change to Prism dev
+
+When template changes reach `main`, **Deploy game templates to Prism dev** runs two jobs on separate GitHub-hosted Ubuntu machines. The staging job scans the source, builds the catalog and playable ZIPs for the push commit, and retains the artifact for seven days. Only the deploy job can use the `prism-dev` environment. It loads the importer and its helpers from the exact trusted main commit running the workflow and reads the selected build artifact as data. **Publish playable game template bundles** independently distributes the public R2 copies.
+
+The newest template push publishes automatically to `dev/default` after staging. Its version is `0.YYYYMMDD.<workflow-run-number>` using the push commit date. A superseded push skips publication. For a manual preview, open **Actions → Deploy game templates to Prism dev → Run workflow**, choose `main`, enter the full 40-character main commit SHA with a retained artifact, and select **plan**. The summary gives aggregate counts. To apply that build, select **publish** and enter a new `MAJOR.MINOR.PATCH` dev version. Older commits can use a retained catalog from a successful main public publisher run and its digest-pinned public ZIPs.
+
+#### Configure the protected dev environment
+
+In repository **Settings → Environments → prism-dev**, restrict deployment branches to the selected branch `main`. Keep reviewed workflow and importer changes on protected `main`. The Warp operator submits three HTTPS forwarding rules for approval, each restricted to its specific upstream host, the `github:actions` source IP set and header tokens (`X-Warp-Token`). Configure the following rule IDs and endpoints. Confirm the gateway accepts the largest staged archive, including its multipart upload overhead.
+
+| Warp rule ID | Allowed upstream methods and paths |
+| --- | --- |
+| `opengame-prism-dev-api` | `GET /api/machine/v1/whoami`, `GET` and `POST /api/machine/v1/editorial`, `POST /api/machine/v1/files` |
+| `opengame-prism-dev-files` | `GET /files/*` for content-addressed player and archive reads |
+| `opengame-prism-dev-channel` | `GET` on the exact game resource path `/resources/<game-resource-id>/channels/default/main.json` |
+
+Once the rules are active, the rule owner issues a forwarding token for each and supplies its HTTPS gateway base ending in `/w/<rule-id>`. Use a dedicated Prism machine identity. The token console currently issues site-wide identities. For a restricted identity, its allowed resources must include the game resource and its workspace grant must cover the configured destination. The importer checks the game resource and its workspace against Prism before editing. Plan requires `content:read`. Publish also requires `content:write`, `files:write` and `dev:publish`. The importer rejects `prod:submit`. Hand the following values to the environment administrator through a private credential channel. Store each value as a `prism-dev` environment secret.
+
+| Environment secret | Operator-supplied value |
+| --- | --- |
+| `OPENGAME_PRISM_MACHINE_WARP_URL`, `OPENGAME_PRISM_MACHINE_WARP_TOKEN` | Machine API gateway and its route token |
+| `OPENGAME_PRISM_FILES_WARP_URL`, `OPENGAME_PRISM_FILES_WARP_TOKEN` | File gateway and its route token for player and archive reads |
+| `OPENGAME_PRISM_CHANNEL_WARP_URL`, `OPENGAME_PRISM_CHANNEL_WARP_TOKEN` | Channel gateway and its route token for the live dev publication |
+| `PRISM_TOKEN` | Prism machine credential authorized for the required file, draft and dev operations |
+| `OPENGAME_PRISM_DEV_CHANNEL_URL` | Canonical HTTPS game directory channel JSON for `dev/default` |
+| `OPENGAME_PRISM_INTERNAL_ORIGIN`, `OPENGAME_PRISM_PLAYER_URL` | Canonical bare HTTPS file origin and approved player URL on that origin at `/files/<sha256>` |
+| `OPENGAME_PRISM_WORKSPACE`, `OPENGAME_PRISM_FOLDER` | Destination workspace and folder for the game archive library |
+
+The gateway addresses carry runner traffic. The importer writes canonical file and player references into Prism cards. Keep gateway mappings, credentials, internal addresses and per-card diagnostics in private operational records. The runner needs HTTPS access to GitHub, its artifact storage, Powerformer Warp and, for legacy artifacts, the public release CDN.
+
+#### Verify a deployment or recover a failed attempt
+
+1. Run **plan** with a retained build. It checks the machine identity, downloads the player and verifies its SHA-256, reads the live dev channel and computes aggregate changes. Exercise archive upload, draft save and publication with an authorized **publish** run containing changes. A matching catalog finishes as a no-op.
+2. The importer verifies archive sizes and SHA-256 digests. Each game archive may be up to 50 MiB. Apply checks the current dev head, saves the planned locales, compares their contents, publishes to dev, and reads back the live result. Verify player playback separately by opening a changed game in dev. Production promotion belongs to Prism operators.
+3. For an artifact failure, confirm the SHA, main staging result and artifact retention. For a gateway failure, have the Warp operator inspect the rule’s traffic audit at the run time. Check rule approval, source IP set, allowed method and path, and forwarding token expiry. For an upstream authorization failure, check the Prism credential and its workspace and folder permissions. Check the canonical player URL, file digest and archive size when file verification fails.
+4. For an interrupted publish, check the live dev head and draft for the selected commit and version. Retry the same commit and version after resolving a transient failure. The runner keeps logs and receipts only in a private temporary directory for that attempt. Recovery on a fresh runner uses Prism state. If another editor changed dev or the existing draft conflicts with the intended contents, review a fresh plan and reconcile the conflicting state before publishing. Coordinate with editors so one publication runs at a time.
+
+Existing editorial order, visibility, tags, CMS-only cards and translations missing from Git are preserved. New cards start hidden; editors choose when to list them. An explicitly withdrawn repository template is hidden. Updated playable sources reference the new package. The shared ZIP player follows the new package. Custom standalone preview URLs and editorial cover overrides remain managed in Prism. When changing the gameplay of a template with a standalone preview, update and check that preview in Prism as part of the release. The normal local startup continues to use the repository and R2. Only an internal tester who opts into `OPENGAME_PRISM_ENV=dev` needs Prism connectivity.
+
+The corporate OpenGame server can use Prism's internal file library for migrated games. Mount the verified Prism bundle index as a read-only JSON file and set `OPENGAME_PRISM_BUNDLE_INDEX` to its path before starting the server. The file uses the same `schemaVersion: 1`, `games[id].sha256`, and `games[id].bytes` format as `templates/game-downloads.json`. Preview and Remix for those IDs use the pinned archive at `/files/<sha256>` on `OPENGAME_PRISM_INTERNAL_ORIGIN`. Other IDs follow the existing release or local source path. To roll back, mount the previous index and restart.
 
 The checked-in `.lfsconfig` excludes LFS downloads by default. Normal clones with Git LFS installed keep pointers until you request the media. Without Git LFS installed, pointers remain ordinary text files. GitHub and local Markdown viewers load registered public README images/GIFs directly, without CMS authentication or an LFS download. Those previews require internet access. Built-in Studio templates and repository catalog source retain their local dependencies. Linked CMS references are not made available offline.
 

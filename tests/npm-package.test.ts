@@ -7,9 +7,11 @@ import { execFileSync } from 'node:child_process';
 import { buildTemplatePublication } from '../.github/scripts/publish-template-catalog.mjs';
 import { pathToFileURL } from 'node:url';
 import { checkReleaseLocks, packageNpm } from '../scripts/package-npm.mjs';
+import { exportAdapters } from '../scripts/export-adapters.ts';
+import { resolvePublicSkillRef } from '../scripts/install-public-skill.ts';
 import { extractArchive, runFile, sha256 } from '../scripts/runtime-assets.mjs';
 import { protocolClient } from '../scripts/smoke-test-package.mjs';
-import { packagedSkills } from '../shared/workflow.ts';
+import { opendesignKernelSkills, packagedSkills } from '../shared/workflow.ts';
 import { mcpRegistry } from '../mcp.ts';
 import { nativeReports } from '../.github/scripts/motion-release.mjs';
 import { onboardingSourceFiles, onboardingTemplateIds } from '../shared/onboarding-templates.ts';
@@ -19,6 +21,63 @@ async function verifyTrackingPolicy(application: string, mode: 'test' | 'stable'
   await symlink(path.resolve('node_modules'), path.join(application, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
   const result = JSON.parse(await runFile(process.execPath, ['--experimental-strip-types', path.resolve('tests/tracking-package.ts'), application, mode]));
   assert.equal(result.passed, true); assert.equal(result.external_requests, 0);
+}
+
+async function verifyPackagedLegacyIntegration(application: string) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'motion-npm-legacy-'));
+  try {
+    const script = path.join(directory, 'legacy-integration.mjs');
+    const url = (file: string) => JSON.stringify(pathToFileURL(path.join(application, file)).href);
+    await writeFile(script, `import {createServer} from 'node:http';
+import {handler} from ${url('server.ts')};
+import {WorkspaceStore} from ${url('workspace.ts')};
+const store = new WorkspaceStore(process.env.MOTION_DATA_DIR);
+const server = createServer((req,res) => handler(req,res,store,{}));
+await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+try {
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const integration = await (await fetch(origin + '/api/integration')).json();
+  const guide = await (await fetch(origin + '/connect/guide?host=codex')).text();
+  const initRes = await fetch(origin + '/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', clientInfo: { name: 'codex', version: '1.0' }, capabilities: {} } }),
+  });
+  const sessionId = initRes.headers.get('mcp-session-id');
+  const listRes = await fetch(origin + '/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}) },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+  });
+  const listed = await listRes.json();
+  console.log(JSON.stringify({
+    name: integration.name,
+    kernelMode: integration.kernelMode,
+    mcpProfile: integration.mcpProfile,
+    integrationTools: integration.tools.map(t => t.name),
+    guide,
+    mcpTools: (listed.result?.tools ?? []).map(t => t.name),
+  }));
+} finally { server.close(); }`);
+    const env = {
+      ...process.env,
+      MOTION_DATA_DIR: path.join(directory, 'data'),
+      OPENMOTION_TELEMETRY: '0',
+      OPENDESIGN_MCP_KERNEL: 'legacy',
+      MOTION_SHARED_EDITOR: '0',
+    };
+    const out = JSON.parse(await runFile(process.execPath, ['--experimental-strip-types', script], { env }));
+    const expectedLegacy = mcpRegistry('phase1').tools.map(tool => tool.name);
+    assert.equal(out.name, 'OpenMotion');
+    assert.equal(out.kernelMode, 'legacy');
+    assert.equal(out.mcpProfile, 'phase1');
+    assert.deepEqual(out.integrationTools, expectedLegacy,
+      'Packaged opendesign app running with OPENDESIGN_MCP_KERNEL=legacy must advertise phase1 legacy tools in /api/integration');
+    assert.deepEqual(out.mcpTools, expectedLegacy,
+      'Packaged opendesign app running with OPENDESIGN_MCP_KERNEL=legacy must expose the matching phase1 legacy tools on /mcp');
+    assert(out.guide.includes('openmotion_get_project'), 'Legacy rollback guide must reference openmotion_get_project');
+    assert(!out.guide.includes('opendesign_discover'), 'Legacy rollback guide must not reference v2 opendesign_discover');
+  } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
 async function verifyHostedTemplates(application: string, commit: string) {
@@ -89,12 +148,9 @@ async function verifyBundledTemplates(application: string) {
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-test('shared Agent instructions keep source-default, optional npm and release controls synchronized', async () => {
-  const section = async file => {
-    const text = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
-    return text.split('## Candidate and publication controls\n')[1].split('\n## ')[0].trim();
-  };
-  const shared = await section('AGENTS.md');
+test('Claude Code imports the shared Agent instructions and release controls', async () => {
+  const instructions = await readFile(new URL('../AGENTS.md', import.meta.url), 'utf8');
+  const shared = instructions.split('## Candidate and publication controls\n')[1].split('\n## ')[0].trim();
   assert(shared.includes('New repository installations use the source bootstrap in docs/install.md'));
   assert(shared.includes('Published npm application installation is optional') && shared.includes('explicit user choice'));
   assert(shared.includes('Never silently substitute npm for source or mix installations'));
@@ -108,7 +164,8 @@ test('shared Agent instructions keep source-default, optional npm and release co
   assert(shared.includes('Consumer jobs receive neither npm OIDC nor R2 credentials'));
   assert(shared.includes('Preserve existing installations, projects, credentials'));
   assert(shared.includes('npm remains the source dependency/build tool'));
-  assert.equal(await section('CLAUDE.md'), shared, 'CLAUDE.md must mirror the AGENTS.md release controls');
+  const claude = await readFile(new URL('../CLAUDE.md', import.meta.url), 'utf8');
+  assert.equal(claude.trim(), '@AGENTS.md');
 });
 
 test('release packaging rejects floating npm versions, lock drift, unpinned native assets and a mismatched browser', async () => {
@@ -133,6 +190,7 @@ test('release packaging rejects floating npm versions, lock drift, unpinned nati
 test('test npm artifacts contain their application, locked manifest and no bundled native runtime', { timeout: 180_000 }, async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'motion-npm-pack-'));
   const before = await readFile('package.json', 'utf8');
+  const beforeMcpRelease = await readFile('shared/mcp-release.json', 'utf8');
   // Sentinels must be names that cannot exist in a contributor checkout: the suite writes
   // them and deletes them again, so reusing a real local-only file name would destroy it.
   const unapproved = ['docs/private-sentinel.md', 'scripts/private-sentinel.mjs', 'private-sentinel.ts',
@@ -148,12 +206,25 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     assert.equal(release.templateEnvironment, 'dev');
     assert.equal(release.runtime.targets['mac-arm64'].minimumOS, undefined);
     assert.equal(release.runtime.targets['win-x64'].minimumOS, 'Windows 11');
-    assert.equal(release.mcp.profile, 'phase1'); assert.deepEqual(release.mcp.tools, mcpRegistry().tools.map(tool => tool.name));
-    assert.deepEqual(release.skills, [...packagedSkills].sort());
+    assert.equal(release.mcp.profile, 'opendesign');
+    assert.deepEqual(release.mcp.tools, mcpRegistry('opendesign').tools.map(tool => tool.name));
+    assert.deepEqual(release.mcp.optionalExtensions.map((ext: any) => ext.name), ['opendesign_show_templates', 'opendesign_show_video']);
+    const expectedSkills = [...packagedSkills, ...opendesignKernelSkills].sort();
+    assert.deepEqual(release.skills, expectedSkills);
     assert.equal(release.installer.sha256, await sha256(built.installer)); assert.equal(release.application.sha256, await sha256(built.application));
     assert.match(release.commit, /^[a-f0-9]{40}$/);
+    const expectedSkillRef = await resolvePublicSkillRef(path.resolve('.'));
+    assert.equal(release.publicSkillRef, expectedSkillRef);
     const application = path.join(directory, 'app'), installer = path.join(directory, 'installer');
     await extractArchive(built.application, application); await extractArchive(built.installer, installer);
+    assert.equal((await json(path.join(application, 'shared/mcp-release.json'))).profile, 'opendesign',
+      'Packaged npm application must ship shared/mcp-release.json aligned with release.mcp.profile');
+    assert.equal(await readFile('shared/mcp-release.json', 'utf8'), beforeMcpRelease,
+      'Packaging must not mutate the source checkout shared/mcp-release.json');
+    const exportedAdapters = path.join(directory, 'exported-adapters');
+    await exportAdapters(application, path.join(directory, 'adapter-data'), exportedAdapters);
+    assert.equal((await json(path.join(exportedAdapters, 'codex/openmotion/scope.json'))).mcpProfile, 'opendesign');
+    assert.equal((await json(path.join(exportedAdapters, 'launch-spec.json'))).env.OPENDESIGN_MCP_KERNEL, 'v2');
     const gameIndex = await json(path.join(application, 'templates/game-downloads.json'));
     assert.deepEqual(gameIndex, release.gameTemplates, 'Public readback must check the objects pinned inside this application');
     for (const [id, bundle] of Object.entries(gameIndex.games) as [string, { sha256: string }][]) {
@@ -205,6 +276,7 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     await assert.rejects(readFile(path.join(application, 'scripts/install-library-skill.mjs')), { code: 'ENOENT' });
     assert.equal((await json(path.join(application, 'package.json'))).version, version);
     await verifyTrackingPolicy(application, 'test');
+    await verifyPackagedLegacyIntegration(application);
     await verifyHostedTemplates(application, release.commit);
     await verifyBundledTemplates(application);
     assert.equal((await json(path.join(application, 'shared/template-config.json'))).environment, 'dev');
@@ -232,6 +304,7 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     const embedded = await json(path.join(bundled, 'release-npm.json'));
     assert.equal(embedded.installer, undefined, 'The containing archive cannot include its own hash');
     assert.equal(embedded.version, version);
+    assert.equal(embedded.publicSkillRef, release.publicSkillRef);
     assert.equal(await sha256(path.join(bundled, embedded.application.url)), release.application.sha256);
     const metadata = await json(path.join(installer, 'package/package.json'));
     assert.equal(metadata.name, (await json('packages/npm/package.json')).name);
@@ -250,9 +323,11 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     assert(help.includes('--onboarding-output'), 'The prebuilt installer must expose the no-reload presentation route');
     for (const host of ['codex', 'claude', 'deepseek', 'workbuddy']) assert(help.includes(host), host);
     await readFile(path.join(installer, 'package/LICENSE'));
-    assert.deepEqual((await readdir(path.join(application, 'skills'))).sort(), [...packagedSkills].sort());
-    assert.equal(release.skills.length, packagedSkills.length);
-    assert(release.skills.every((name: string) => name.startsWith('openmotion-')));
+    assert.deepEqual((await readdir(path.join(application, 'skills'))).sort(), expectedSkills);
+    assert.equal(release.skills.length, expectedSkills.length);
+    assert(release.skills.includes('opendesign'));
+    assert(release.skills.every((name: string) => name === 'opendesign' || name.startsWith('openmotion-')));
+    assert.equal(await readFile(path.join(application, 'skills/opendesign/SKILL.md'), 'utf8'), await readFile('skills/opendesign/SKILL.md', 'utf8'));
     assert.match(await readFile(path.join(application, 'skills/openmotion-video/agents/openai.yaml'), 'utf8'), /OpenMotion Video/);
     assert.match(await readFile(path.join(application, 'skills/openmotion-media/agents/openai.yaml'), 'utf8'), /OpenMotion Media/);
     for (const document of ['skills/openmotion-video/SKILL.md', 'skills/openmotion-video/workflows/director.md', 'skills/openmotion-media/SKILL.md', 'skills/openmotion-media/references/materials.md', 'skills/openmotion-video/references/shared/context.md', 'skills/openmotion-video/references/shared/native.md', 'skills/openmotion-video/references/shared/typography.md', 'skills/openmotion-video/references/shared/fonts.md', 'skills/openmotion-video/fonts/catalog.json', 'scripts/prepare-font.ts', 'scripts/font-specimen.ts', 'skills/openmotion-video/references/shared/verification.md', 'skills/openmotion-video/workflows/recreate.md', 'phase1.ts', 'shared/phase1-tools.ts', 'shared/mcp-profiles.json']) {
@@ -290,8 +365,9 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     assert(entries.includes('scripts/inline-onboarding.mjs'));
     assert(entries.includes('mcp-ui/template-recommendations/inline.fragment.html'));
     assert(entries.includes('shared/editor-launch.pl'), 'macOS shared editor launcher must ship');
-    for (const script of ['vision-runtime.mjs', 'lint-project.mjs', 'recover-workspace-lock.ts', 'cleanup-harness-bundles.mjs', 'npm-installer.mjs', 'npm-hosts.mjs', 'check-installed-mcp.mjs', 'mcp-client.mjs', 'diagnostics.mjs', 'zip.mjs', 'diagnostic-redaction.mjs', 'install-onboarding.mjs', 'onboarding-catalog.ts', 'open-template-library.ts']) assert(entries.includes('scripts/' + script), 'Runtime diagnostic and lint entry must ship: ' + script);
+    for (const script of ['vision-runtime.mjs', 'lint-project.mjs', 'recover-workspace-lock.ts', 'cleanup-harness-bundles.mjs', 'npm-installer.mjs', 'npm-hosts.mjs', 'workbuddy-config.mjs', 'check-installed-mcp.mjs', 'mcp-client.mjs', 'diagnostics.mjs', 'zip.mjs', 'diagnostic-redaction.mjs', 'install-onboarding.mjs', 'onboarding-catalog.ts', 'open-template-library.ts']) assert(entries.includes('scripts/' + script), 'Runtime diagnostic and lint entry must ship: ' + script);
     await readFile(path.join(installer, 'package/scripts/check-installed-mcp.mjs'));
+    await access(path.join(installer, 'package/scripts/workbuddy-config.mjs'));
     const diagnosticFile = path.join(directory, 'packaged-diagnostics.zip');
     await runFile(process.execPath, [cli, 'diagnostics', '--home', path.join(directory, 'not-installed'), '--output', diagnosticFile]);
     assert.match(await runFile('unzip', ['-p', diagnosticFile, 'metadata.json']), new RegExp(version.replaceAll('.', '\\.')));

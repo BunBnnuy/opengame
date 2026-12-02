@@ -14,7 +14,7 @@ import {
   type GameSetting,
   type GameStyle,
 } from '../../../shared/game-contract';
-import type { GatewayStatus, Modality, Model } from '../../../shared/gateway';
+import { isModelRunnableOnProvider, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
 import type { SuperAgentContextTag, SuperAgentResourceAttachment } from '../../../shared/super-agent';
 import { Popover } from '../components/ui/Popover';
 import { Tooltip } from '../components/ui/Tooltip';
@@ -22,7 +22,7 @@ import { PlayableAdPreview } from './PlayableAdPreview';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import {
-  genreCovers,
+  genreFigures,
   genreLabels,
   settingCovers,
   settingLabels,
@@ -160,11 +160,13 @@ export function canChoosePlayableAd(options: Partial<Pick<ModeComposerOptions, '
 /**
  * A portrait, single-player game brief with the ad option on is built as a playable ad
  * (shown to users as a money-making mini game). New briefs start with the option on and no
- * explicit layout; that unset layout counts as portrait only when no template is attached,
- * so remixing a template keeps the template's own layout and format.
+ * explicit layout; that unset layout counts as portrait when no template or a community template
+ * is attached (the Game Studio switch decides the format), so only remixing a built-in template keeps
+ * the template's own layout and format.
  */
 export function isPlayableAd(options: Pick<ModeComposerOptions, 'gameOrientation' | 'gamePlayableAd'> & Partial<Pick<ModeComposerOptions, 'gameTemplate'>>): boolean {
-  const portrait = options.gameOrientation === 'portrait' || (options.gameOrientation === null && !options.gameTemplate);
+  const portrait = options.gameOrientation === 'portrait'
+    || (options.gameOrientation === null && (!options.gameTemplate || Boolean(options.gameTemplate.external)));
   return portrait && options.gamePlayableAd && canChoosePlayableAd(options);
 }
 
@@ -968,7 +970,8 @@ export function formatModePromptPrefix(
     if (layout) {
       parts.push(`Layout: ${layout === 'portrait' ? 'Portrait (9:16)' : 'Landscape (16:9)'}`);
     }
-    parts.push(`Players: ${isPlayableAd(options) ? 'Playable ad' : 'Single player'}`);
+    parts.push('Players: Single player');
+    if (isPlayableAd(options)) parts.push('Format hint: Playable ad (UI default, non-binding)');
     if (options.gameTemplate) parts.push(`Template: ${options.gameTemplate.title}`);
   } else {
     parts.push(`Mode: ${mode.label}`);
@@ -1210,6 +1213,7 @@ export function ModeComposerTopBar({
   options,
   attachments,
   disabled,
+  showPlayableAdSwitch = true,
   onChange,
   onCatalogModelsChange,
   onCatalogChange,
@@ -1221,6 +1225,8 @@ export function ModeComposerTopBar({
   options: ModeComposerOptions;
   attachments?: SuperAgentResourceAttachment[];
   disabled?: boolean;
+  /** False while the Game Studio hero, which owns the money-making game switch, is on screen. */
+  showPlayableAdSwitch?: boolean;
   onChange: (patch: Partial<ModeComposerOptions>) => void;
   onCatalogModelsChange?: (models: Model[]) => void;
   onCatalogChange?: (catalog: { models: Model[]; routes: GatewayStatus['routes']; providers?: GatewayStatus['providers'] }) => void;
@@ -1470,7 +1476,7 @@ export function ModeComposerTopBar({
 
             {list.map(model => {
               const isSelected = modelsActive && selectedId === model.id;
-              const ready = providerReady(providers, model.provider);
+              const ready = isModelRunnableOnProvider(model, providers);
               return (
                 <Button
                   key={model.id}
@@ -3413,7 +3419,7 @@ export function ModeComposerTopBar({
             >
               <span key={selectedId ?? 'any'} className="om-sa-pill-swap">
                 {selectedCover ? (
-                  <img className="om-sa-game-pill-thumb" src={selectedCover} alt="" />
+                  <img className="om-sa-game-pill-thumb" data-genre-figure={menuKey === 'game-genre' || undefined} src={selectedCover} alt="" decoding="async" />
                 ) : (
                   <RemixIcon name={fallbackIcon} size={13} />
                 )}
@@ -3460,7 +3466,7 @@ export function ModeComposerTopBar({
                     }}
                   >
                     {cover ? (
-                      <img src={cover} alt="" />
+                      <img src={cover} data-genre-figure={menuKey === 'game-genre' || undefined} alt="" loading="lazy" decoding="async" />
                     ) : (
                       <span className="om-sa-game-art-fallback" aria-hidden="true">
                         <RemixIcon name={fallbackIcon} size={18} />
@@ -3476,7 +3482,6 @@ export function ModeComposerTopBar({
       );
     };
 
-    const playableAd = isPlayableAd(options);
     return (
       <div className="om-sa-composer-top-bar" role="group" aria-label={t('Game studio options')}>
         {renderGameArtPicker({
@@ -3487,7 +3492,7 @@ export function ModeComposerTopBar({
           selectedId: options.gameGenre,
           items: gameGenres,
           labels: genreLabels,
-          covers: genreCovers,
+          covers: genreFigures,
           onSelect: id => onChange({ gameGenre: id as GameGenre | null }),
         })}
         {renderGameArtPicker({
@@ -3622,19 +3627,21 @@ export function ModeComposerTopBar({
             </div>
           </div>
         </Popover>
-        {canChoosePlayableAd(options) && (
+        {/* On a new task the Game Studio hero picks the money-making game option; this switch only
+            shows where the hero is not on screen, such as a conversation already under way. */}
+        {showPlayableAdSwitch && canChoosePlayableAd(options) && (
           <Tooltip
             label={t('Create an instantly playable portrait game with “Play again” and “Go to store” buttons added automatically.')}
             preview={<PlayableAdPreview />}
           >
             <label
               className="om-sa-composer-top-pill cursor-pointer"
-              data-active={playableAd || undefined}
+              data-active={isPlayableAd(options) || undefined}
             >
-              <span>{t('Ad-revenue game')}</span>
+              <span>{t('Playable ad', undefined, 'game mode')}</span>
               <Toggle
-                label={t('Ad-revenue game')}
-                checked={playableAd}
+                label={t('Playable ad', undefined, 'game mode')}
+                checked={isPlayableAd(options)}
                 disabled={disabled}
                 onCommit={enabled => onChange({ gamePlayableAd: enabled })}
               />

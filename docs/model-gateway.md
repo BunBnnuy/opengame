@@ -107,7 +107,7 @@ Studio 与 MCP 复用 `ModelGateway` 业务层及工作区文件，但不要求�
 4. 核对 job 的 `projectId`，读取该工程的新 revision，再将 `assets[].path` 写入 HTML 的原生 image/video/audio 元素。
 5. 使用现有 lint、预览、导出和验证工具完成影片。
 
-参考图修改使用同一 `openmotion_generate_asset`，增加 `referenceAsset:"assets/original.png"` 并选择 `supportsImageReference:true` 的图片模型。输入只接受发起工程内的 PNG/JPEG/WebP 文件：OpenDesign 账号/Cloud 通道限制不超过 2 MiB，其他本地适配器保持 20 MB 上限。提交时创建不可变副本并记录路径、SHA-256、字节数；原文件在排队后变动不会改变该任务输入。任务仍只生成新文件，MCP 调用方另行决定是否写入合成。
+参考图修改使用同一 `openmotion_generate_asset`，增加 `referenceAsset:"assets/original.png"` 并选择 `supportsImageReference:true` 的图片模型。输入只接受发起工程内的 PNG/JPEG/WebP 文件：OpenDesign 账号/Cloud 通道受理不超过 30 MiB（上传时按服务端与上游预算自动适配，不改动本地原图），其他本地适配器保持 20 MB 上限。提交时创建不可变副本并记录路径、SHA-256、字节数；原文件在排队后变动不会改变该任务输入。任务仍只生成新文件，MCP 调用方另行决定是否写入合成。
 
 ## 数据、并发与限制
 
@@ -133,7 +133,7 @@ Configuration, catalogues, jobs and staging files live under `MOTION_DATA_DIR/mo
 
 ## OpenDesign Cloud adapter
 
-When creating a media task at the production OpenDesign API, the gateway sends `X-Source-Product: openmotion` and `X-OpenMotion-Job-Id` with the local generation job UUID. Direct account requests and Cloud requests retain the same UUID as their idempotency key. Custom Cloud origins retain their existing headers. For account CLI submissions, Motion passes `VELA_SOURCE_PRODUCT` and `VELA_OPENMOTION_JOB_ID` to the generation command. CLI attribution requires a connector release that forwards both values. The pinned 0.1.10 connector ignores them. A source marker identifies the application that initiated a task. The account or workspace billing system determines its charge.
+When creating a media task at the production OpenDesign API, the gateway sends `X-Source-Product: openmotion` and `X-OpenMotion-Job-Id` with the local generation job UUID. Direct account requests and Cloud requests retain the same UUID as their idempotency key. Custom Cloud origins retain their existing headers. For account CLI submissions, Motion passes `VELA_SOURCE_PRODUCT` and `VELA_OPENMOTION_JOB_ID` to the generation command. The pinned connector forwards the validated source product and job UUID on supported production media routes. A source marker identifies the application that initiated a task. The account or workspace billing system determines its charge.
 
 Cloud discovery is bound to the effective API key, origin and configuration revision in a private cache envelope. Missing or mismatched caches are refreshed on Cloud-specific model listing or explicit sync; general listings remain local so a slow Cloud connection cannot block other providers. Successful sync replaces the Cloud catalogue, including an empty result. Failures retain only matching cached rows, with a short automatic retry cooldown; explicit Sync models bypasses the cooldown. Legacy unbound Cloud rows are ignored. Late responses from an earlier connection cannot replace the current catalogue. Discovery never submits generation jobs.
 

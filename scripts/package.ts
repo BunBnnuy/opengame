@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { distributionFiles, requireDownloadedMedia } from './distribution.ts';
+import { resolveNodeProductId } from '../shared/product-identity.ts';
 import { zip } from './zip.mjs';
 export { zip } from './zip.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -36,7 +37,7 @@ async function main() {
   const { packageTemplateConfig } = await import('../shared/template-config.ts');
   const { releaseProfile } = await import('../shared/mcp-registry.ts');
   const flags = process.argv.slice(2);
-  if (flags.length > 2 || flags.some(flag => !/^--(?:mcp-profile=(?:legacy|phase1)|template-env=(?:dev|prod))$/.test(flag))) throw new Error('Usage: package.ts [--mcp-profile=legacy|phase1] [--template-env=dev|prod]');
+  if (flags.length > 2 || flags.some(flag => !/^--(?:mcp-profile=(?:legacy|phase1|opendesign)|template-env=(?:dev|prod))$/.test(flag))) throw new Error('Usage: package.ts [--mcp-profile=legacy|phase1|opendesign] [--template-env=dev|prod]');
   const profile = flags.find(flag => flag.startsWith('--mcp-profile='))?.split('=')[1] ?? releaseProfile;
   const templateConfig = packageTemplateConfig(flags.find(flag => flag.startsWith('--template-env='))?.split('=')[1]);
   const { mcpRegistry } = await import('../mcp.ts');
@@ -64,12 +65,22 @@ async function main() {
   let commit: string | null;
   try { commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
   catch { commit = JSON.parse(await readFile(path.join(root, 'shared/build-info.json'), 'utf8')).commit; }
-  const overrides: Record<string, unknown> = { 'shared/mcp-release.json': { profile }, 'shared/template-config.json': templateConfig,
-    'shared/build-info.json': { commit } };
+  const mcpConfig = JSON.parse(await readFile(path.join(root, '.mcp.json'), 'utf8'));
+  if (profile === 'opendesign') {
+    mcpConfig.mcpServers.openmotion.env = { ...mcpConfig.mcpServers.openmotion.env, OPENDESIGN_MCP_KERNEL: 'v2' };
+  } else if (mcpConfig.mcpServers?.openmotion?.env) {
+    delete mcpConfig.mcpServers.openmotion.env.OPENDESIGN_MCP_KERNEL;
+    if (Object.keys(mcpConfig.mcpServers.openmotion.env).length === 0) delete mcpConfig.mcpServers.openmotion.env;
+  }
+  const overrides: Record<string, unknown> = { '.mcp.json': mcpConfig, 'shared/mcp-release.json': { profile }, 'shared/template-config.json': templateConfig,
+    'shared/build-info.json': { commit, product: resolveNodeProductId() },
+    'templates/game-downloads.json': { schemaVersion: 1, games } };
   const entries = await Promise.all(files.sort().map(async file => ({ name: manifest.name + '/' + file,
     data: overrides[file] ? Buffer.from(JSON.stringify(overrides[file], null, 2) + '\n') : await readFile(path.join(root, file)) })));
   for (const entry of await packageModernMcpSdk()) entries.push({ ...entry, name: manifest.name + '/' + entry.name });
-  entries.push({ name: manifest.name + '/templates/game-downloads.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, games }, null, 2) + '\n') });
+  if (!files.includes('templates/game-downloads.json')) {
+    entries.push({ name: manifest.name + '/templates/game-downloads.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, games }, null, 2) + '\n') });
+  }
   await mkdir(path.join(root, 'dist'), { recursive: true });
   const output = `dist/${manifest.name}-${manifest.version}${profile === 'legacy' ? '' : '-' + profile}${templateConfig.environment === 'dev' ? '-dev' : ''}.zip`;
   await (await import('node:fs/promises')).writeFile(path.join(root, output), zip(entries));

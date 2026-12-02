@@ -4,6 +4,7 @@ import { findLandingScene, findMediaStudio, findTechniqueStudio } from './studio
 export const providerSetupEntries = [
   'agent_providers', 'agent_media_signed_out', 'agent_media_upgrade_free', 'agent_media_upgrade_go',
   'agent_media_balance_low', 'agent_media_key_rejected', 'agent_media_handbook',
+  'agent_game_publish_signed_out', 'agent_design_deploy_signed_out',
 ] as const;
 export type ProviderSetupEntry = typeof providerSetupEntries[number];
 
@@ -20,7 +21,8 @@ export function workspacePageName(query: URLSearchParams, hash: string) {
 export function isWorkspaceSettingsPage(search: string, hash = '', capabilities?: readonly CapabilityDefinition[]) {
   const query = new URLSearchParams(search), page = workspacePageName(query, hash);
   if (page === 'model') return Boolean(query.get('model'));
-  if (page === 'model-hub') return Boolean(query.get('hub'));
+  // Every model hub URL resolves to a hub or to Explore (see readWorkspacePage), never to a project.
+  if (page === 'model-hub') return true;
   if (page === 'create') return Boolean(findLandingScene(query.get('scene'), capabilities));
   return page === 'settings' || page === 'mcp' || page === 'assets' || page === 'skills' || page === 'brand-kit' || page === 'explore' || page === 'motion' || page === 'audio' || page === 'agent' || page === 'scenario' || page === 'scenarios' || Boolean(findMediaStudio(page) || findTechniqueStudio(page));
 }
@@ -69,7 +71,14 @@ function workspacePagePreview(origin: string, target: 'templates' | 'providers' 
   const query = new URLSearchParams(target === 'templates' ? { templates: '1' } : undefined);
   if (target === 'providers') {
     const entry = resolveProviderSetupEntry(options.entry);
-    if (entry === 'agent_media_signed_out' || entry === 'agent_media_upgrade_free' || entry === 'agent_media_upgrade_go' || entry === 'agent_media_balance_low') {
+    if (
+      entry === 'agent_media_signed_out'
+      || entry === 'agent_media_upgrade_free'
+      || entry === 'agent_media_upgrade_go'
+      || entry === 'agent_media_balance_low'
+      || entry === 'agent_game_publish_signed_out'
+      || entry === 'agent_design_deploy_signed_out'
+    ) {
       query.set('provider', 'account');
     }
     if (options.attributeEntry !== false) query.set('entry_from', entry);

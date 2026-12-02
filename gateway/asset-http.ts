@@ -10,6 +10,7 @@ import type { WorkspaceStore } from '../workspace.ts';
 import { MAX_ASSET_BYTES } from '../shared/asset-limits.ts';
 import { mediaFilename } from '../shared/render-name.ts';
 import { AssetLibrary, libraryId } from './asset-library.ts';
+import { isStaticImageOrGlbFilename } from './asset-probe.ts';
 import { requireNativeRuntime } from '../scripts/npm-runtime.mjs';
 import { pluginRoot } from '../hyperframes.ts';
 
@@ -22,19 +23,29 @@ export async function assetHttp(req: IncomingMessage, res: ServerResponse, url: 
     const expectedModality = url.searchParams.get('modality') === 'video' ? 'video' : undefined;
     if (!/^[\w-]{1,100}$/.test(requestId) || !name || name.length > 200) throw new Error('A filename and stable requestId are required');
     if (Number(req.headers['content-length']) > MAX_ASSET_BYTES) { res.writeHead(413); res.end(); return true; }
-    await requireNativeRuntime(pluginRoot, 'media');
+    // Pre-gate video, audio, and non-fallback uploads before streaming; static images and GLB can be verified without FFmpeg.
+    if (expectedModality === 'video' || !isStaticImageOrGlbFilename(name)) {
+      await requireNativeRuntime(pluginRoot, 'media', { requireUnmanagedMedia: true, retryScope: 'same_request' });
+    }
     const staging = await store.safePath('uploads', library.root);
     await mkdir(staging, { recursive: true, mode: 0o700 });
     const filename = path.join(staging, randomUUID()); let size = 0;
     try {
       const file = await open(filename, 'wx', 0o600);
-      await pipeline(req, new Transform({ transform(chunk, _encoding, callback) {
-        size += chunk.length; callback(size > MAX_ASSET_BYTES ? new Error('Asset exceeds 500 MB') : null, chunk);
-      } }), file.createWriteStream());
+      let sink: ReturnType<typeof file.createWriteStream> | undefined;
+      try {
+        sink = file.createWriteStream({ autoClose: false });
+        await pipeline(req, new Transform({ transform(chunk, _encoding, callback) {
+          size += chunk.length; callback(size > MAX_ASSET_BYTES ? new Error('Asset exceeds 500 MB') : null, chunk);
+        } }), sink);
+      } finally {
+        sink?.destroy();
+        await file.close();
+      }
       const asset = await library.importFile(filename, { requestId, name, expectedModality,
         assetId: url.searchParams.get('assetId') ?? undefined, parentVersionId: url.searchParams.get('parentVersionId') ?? undefined });
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ asset }));
-    } finally { await rm(filename, { force: true }); }
+    } finally { await rm(filename, { force: true }).catch(() => {}); }
     return true;
   }
   const media = url.pathname.match(/^\/api\/assets\/([^/]+)\/versions\/([^/]+)\/(?:file|media)$/);

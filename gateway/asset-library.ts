@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { ATOMIC_FILE_RENAME_DELAYS_MS, renameWithRetry } from '../scripts/runtime-assets.mjs';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import type { WorkspaceStore } from '../workspace.ts';
@@ -34,7 +35,10 @@ export const assetHash = (value: unknown) => createHash('sha256').update(JSON.st
 export async function atomicAssetJson(file: string, value: unknown) {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
-  try { await writeFile(temp, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await rename(temp, file); }
+  try {
+    await writeFile(temp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
+    await renameWithRetry(temp, file, { delaysMs: ATOMIC_FILE_RENAME_DELAYS_MS });
+  }
   finally { await rm(temp, { force: true }); }
 }
 export function assetName(value: unknown) {
@@ -110,12 +114,12 @@ export class AssetLibrary {
     if (input.references !== undefined && !Array.isArray(input.references)) throw new Error('Asset references must be an array');
     for (const reference of input.references ?? []) {
       if (!reference || typeof reference !== 'object' || Array.isArray(reference) || Object.keys(reference).some(key => !['assetId', 'versionId'].includes(key))
-        || !libraryId(reference.assetId) || !libraryId(reference.versionId)) throw new Error('Invalid asset reference');
+        || !libraryId(reference.assetId) || !libraryId(reference.versionId)) throw new Error('Invalid asset reference (expected { assetId, versionId })');
       await this.resolve(reference);
     }
   }
   /** Snapshot untrusted local input before decoding, hashing or taking the metadata lock. */
-  async prepare(sourcePath: string) {
+  async prepare(sourcePath: string, options?: { retryScope?: 'same_request' | 'retry_save' }) {
     const staging = await this.file(`staging/${randomUUID()}`);
     await mkdir(path.dirname(staging), { recursive: true, mode: 0o700 });
     const source = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -123,13 +127,21 @@ export class AssetLibrary {
       const info = await source.stat();
       if (!info.isFile() || !info.size || info.size > MAX_ASSET_BYTES) throw new Error('Asset must be a file of at most 500 MB');
       const digest = createHash('sha256'); let bytes = 0;
-      await pipeline(source.createReadStream({ autoClose: false }), new Transform({ transform(chunk, _encoding, callback) {
-        bytes += chunk.length; digest.update(chunk);
-        callback(bytes > MAX_ASSET_BYTES ? new Error('Asset exceeds 500 MB') : null, chunk);
-      } }), (await open(staging, 'wx', 0o600)).createWriteStream());
-      const media = await probeLibraryMedia(staging);
+      const stagingFile = await open(staging, 'wx', 0o600);
+      let sink: ReturnType<typeof stagingFile.createWriteStream> | undefined;
+      try {
+        sink = stagingFile.createWriteStream({ autoClose: false });
+        await pipeline(source.createReadStream({ autoClose: false }), new Transform({ transform(chunk, _encoding, callback) {
+          bytes += chunk.length; digest.update(chunk);
+          callback(bytes > MAX_ASSET_BYTES ? new Error('Asset exceeds 500 MB') : null, chunk);
+        } }), sink);
+      } finally {
+        sink?.destroy();
+        await stagingFile.close();
+      }
+      const media = await probeLibraryMedia(staging, options);
       return { file: staging, media, bytes, sha256: digest.digest('hex') };
-    } catch (error) { await rm(staging, { force: true }); throw error; }
+    } catch (error) { await rm(staging, { force: true }).catch(() => {}); throw error; }
     finally { await source.close(); }
   }
   /** Caller owns the workspace lock. Prepared files are private immutable snapshots. */
@@ -147,7 +159,7 @@ export class AssetLibrary {
     const filename = `media.${media.extension}`, target = await this.file(`files/${id}/${versionId}/${filename}`);
     await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     try {
-      await rename(prepared.file, target);
+      await renameWithRetry(prepared.file, target, { delaysMs: ATOMIC_FILE_RENAME_DELAYS_MS });
       const now = Date.now();
       const resolvedAudioKind = media.modality === 'audio'
         ? (isAudioKind(input.version.audioKind)

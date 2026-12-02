@@ -13,11 +13,10 @@
  */
 import type { GamePackageTarget } from './gamePackage';
 import { GAME_PUBLISH_DEV_TOOLS, type GamePublishDevToolId } from './devTools';
-import { PLAYABLE_NETWORKS } from './playableNetworks';
-import type { WechatStepKey } from './wechatClient';
+import { PLAYABLE_NETWORKS, playableNetwork, type PlayableNetwork, type PlayableNetworkId } from './playableNetworks';
 import type { platformIcons } from '../../../../packages/design-system/platform-icons.js';
 
-export type GamePublishPlatformId = 'wechat' | 'douyin-minigame' | 'qq' | 'xiaohongshu' | 'douyin' | 'itch' | 'telegram' | 'playable-ad';
+export type GamePublishPlatformId = 'wechat' | 'douyin-minigame' | 'qq' | 'taptap' | 'xiaohongshu' | 'douyin' | 'itch' | 'telegram' | 'playable-ad';
 
 export interface GamePublishField {
   label: string;
@@ -61,24 +60,37 @@ export interface GamePublishPlatform {
   resultHref?: string;
 }
 
-/** Platforms shown in the platform tiles, in order. */
-export const ENABLED_PUBLISH_PLATFORMS: readonly GamePublishPlatformId[] = ['wechat', 'douyin-minigame', 'qq', 'xiaohongshu', 'douyin', 'itch', 'telegram', 'playable-ad'];
+/** Game platforms shown in the platform tiles, in order. Playable ads are shown as one tile per network (PLAYABLE_NETWORKS). */
+export const ENABLED_PUBLISH_PLATFORMS: readonly GamePublishPlatformId[] = ['wechat', 'douyin-minigame', 'qq', 'taptap', 'xiaohongshu', 'douyin', 'itch', 'telegram'];
 
 const WECHAT_CONSOLE = { label: 'Open WeChat console', href: 'https://mp.weixin.qq.com/' };
 const DOUYIN_CONSOLE = { label: 'Open Douyin developer console', href: 'https://developer.open-douyin.com/console' };
 const QQ_CONSOLE = { label: 'Open QQ console', href: 'https://q.qq.com/' };
+/**
+ * TapTap (China) H5 games. Requirements from the official docs (checked 2026-11-30):
+ *  - store art: https://developer.taptap.cn/docs/store/release/publish/material/
+ *  - H5 zip layout and upload: `taptap-cli upload-h5-package` (https://developer.taptap.cn/v3/cli/command-reference/);
+ *    the zip root must hold exactly one game folder with index.html directly inside it.
+ *  - developer verification: https://developer.taptap.cn/minigameapidoc/quick-start/guide/registration-login/
+ *  - review and launch: https://developer.taptap.cn/minigameapidoc/quick-start/guide/game-publish/version/
+ * Uploading with the user's TapTap account (taptap-cli or an OpenAPI) needs the user's own login on a local or
+ * backend service: see gamePublishAdapter.ts. The panel builds the files and guides the console steps.
+ */
+const TAPTAP_CONSOLE = { label: 'Open TapTap developer center', href: 'https://developer.taptap.cn/' };
+const TAPTAP_MATERIAL_DOCS = { label: 'TapTap store art rules', href: 'https://developer.taptap.cn/docs/store/release/publish/material/' };
+const TAPTAP_CLI_DOCS = { label: 'TapTap CLI docs', href: 'https://developer.taptap.cn/v3/cli/' };
 
 export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
   {
     id: 'wechat',
     group: 'China',
     name: 'WeChat Mini Game',
-    effort: 'The Agent guides you step by step · port, preview and upload here',
+    effort: 'Configure, port, preview and upload here',
     badge: '微',
     icon: 'wechat-minigame',
     devTool: 'wechat-devtools',
-    // Guided by the Agent in the conversation (skills/openmotion-game/references/wechat-minigame-port.md);
-    // the panel shows WECHAT_STEPS from the local service's progress record.
+    // Self-contained 3-step right-hand publish wizard (WechatProgress.tsx) backed by
+    // gateway/wechat-minigame.ts and skills/openmotion-game/references/wechat-minigame-port.md.
     steps: [],
     resultTitle: 'Released on WeChat',
     resultDetail: 'Every WeChat user can find and play it.',
@@ -99,7 +111,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
         why: 'Only your Douyin developer account can get an AppID.',
         todo: ['Sign in to the Douyin developer console; register a Mini Game if you do not have one', 'Copy the AppID'],
         links: [DOUYIN_CONSOLE],
-        cta: 'Done',
+        cta: 'Next step',
       },
       {
         short: 'Upload',
@@ -138,7 +150,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
         why: 'Only your QQ Mini Program account can get an AppID.',
         todo: ['Sign in to the QQ Mini Program console and create a Mini Game', 'Copy the AppID'],
         links: [QQ_CONSOLE],
-        cta: 'Done',
+        cta: 'Next step',
       },
       {
         short: 'Upload',
@@ -162,6 +174,75 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
     resultHref: QQ_CONSOLE.href,
   },
   {
+    id: 'taptap',
+    group: 'China',
+    name: 'TapTap',
+    effort: 'The Agent publishes it with TapTap CLI in the conversation · steps also here',
+    badge: 'Tap',
+    steps: [
+      {
+        short: 'Account',
+        title: 'Verify your developer account and create the game',
+        why: 'Only a verified TapTap developer can submit for review, and only you can verify your identity.',
+        todo: [
+          'Sign in to the TapTap developer center and finish developer verification (ID card for individuals, business license for companies)',
+          'Click Create game and choose Mini Game as the play type',
+          'Use the same game name as on your software copyright or license, with only these symbols: ：，？！~ - ·',
+        ],
+        links: [TAPTAP_CONSOLE],
+        cta: 'Next step',
+      },
+      {
+        kind: 'package',
+        packageTarget: 'taptap',
+        short: 'Download',
+        title: 'Download the H5 package',
+        why: 'TapTap takes a zip whose root holds one game folder with index.html directly inside it.',
+        todo: ['Download the zip'],
+        cta: 'Downloaded',
+      },
+      {
+        kind: 'package',
+        packageTarget: 'taptap-store',
+        short: 'Store art',
+        title: 'Download the store art',
+        why: 'Built from the game cover and description in the sizes TapTap asks for. If the Agent is publishing for you, it takes the gameplay screenshots in the conversation.',
+        todo: ['Download the zip', 'If publishing without the Agent: take at least 3 different gameplay screenshots in the preview'],
+        links: [TAPTAP_MATERIAL_DOCS],
+        cta: 'Downloaded',
+      },
+      {
+        short: 'Upload',
+        title: 'Fill in the store page and upload the package',
+        why: 'Uploading needs your TapTap developer account.',
+        todo: [
+          'Open Store, then Store info: the icon, the 16:9 image, 3 or more screenshots and the description go here; if the Agent is publishing for you, it uploads the ones it made',
+          'If players can download or play it, TapTap\'s material rules also ask for a gameplay video of 15 seconds or more',
+          'Open Store, then Mini Game, then Package management: click Upload package, choose the H5 zip and the same orientation as the game',
+          'If the Agent is publishing for you, it does this with TapTap CLI in the conversation; sign in when it sends you the link',
+        ],
+        links: [TAPTAP_CONSOLE, TAPTAP_CLI_DOCS],
+        cta: 'I uploaded it',
+      },
+      {
+        short: 'Review',
+        title: 'Fill in qualifications, then submit for review',
+        why: 'TapTap only lets you submit for review yourself.',
+        todo: [
+          'Open Store, then Mini Game, then Qualifications, and fill them in',
+          'Check in Qualifications whether you need a license number (in-app purchases or text story simulation can require one); without one, choose Live (trial version) or Playable',
+          'Open the development version, click Submit for review, set the status and launch time, then submit',
+        ],
+        links: [TAPTAP_CONSOLE],
+        cta: 'I submitted it',
+      },
+    ],
+    resultTitle: 'You submitted it to TapTap',
+    resultDetail: 'A new game is usually reviewed in 1–3 days; the result shows in the TapTap developer center',
+    resultAction: 'Open TapTap developer center',
+    resultHref: TAPTAP_CONSOLE.href,
+  },
+  {
     id: 'xiaohongshu',
     group: 'China',
     name: 'Xiaohongshu Mini Tool',
@@ -172,7 +253,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
       {
         kind: 'package',
         packageTarget: 'xiaohongshu',
-        short: 'Package',
+        short: 'Download',
         title: 'Download the offline package',
         why: 'Xiaohongshu does not allow inline scripts, so the scripts are moved into files.',
         todo: ['Download the zip'],
@@ -206,7 +287,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
       {
         kind: 'package',
         packageTarget: 'douyin',
-        short: 'Package',
+        short: 'Download',
         title: 'Download the package',
         why: 'Interactive Space takes a zip with index.html at the root, up to 8 MB.',
         todo: ['Download the zip'],
@@ -241,7 +322,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
       {
         kind: 'package',
         packageTarget: 'itch',
-        short: 'Package',
+        short: 'Download',
         title: 'Download the HTML5 zip',
         why: 'itch.io plays HTML5 games from a zip with index.html at the root.',
         todo: ['Download the zip'],
@@ -283,7 +364,7 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
         why: 'Only you can create bots with BotFather.',
         todo: ['Open BotFather and send /newbot to create a bot', 'Send /mybots, choose your bot, then Bot Settings, then Menu Button, and paste the game link'],
         links: [{ label: 'Open BotFather', href: 'https://t.me/BotFather' }],
-        cta: 'Done',
+        cta: 'Next step',
       },
     ],
     resultTitle: 'You attached it to your Telegram bot',
@@ -297,18 +378,11 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
     badge: 'Ad',
     steps: [
       {
-        short: 'Network',
-        title: 'Which ad network?',
-        why: 'You decide where to advertise; the package follows that network\'s rules.',
-        todo: ['Choose one ad network'],
+        short: 'Configure',
+        title: 'Configure ad export',
+        why: 'Pick an ad network and add at least one store link for the download button.',
+        todo: [],
         pick: PLAYABLE_NETWORKS.map(network => network.name),
-        cta: 'Next step',
-      },
-      {
-        short: 'Store links',
-        title: 'Add your store links',
-        why: 'Only you know where players should download the app. The store button opens these links.',
-        todo: ['Paste the App Store link', 'Paste the Google Play link'],
         fields: [
           { label: 'iOS App Store link', placeholder: 'https://apps.apple.com/app/id…' },
           { label: 'Google Play link', placeholder: 'https://play.google.com/store/apps/details?id=…' },
@@ -319,8 +393,8 @@ export const GAME_PUBLISH_PLATFORMS: readonly GamePublishPlatform[] = [
         kind: 'package',
         packageTarget: 'playable',
         short: 'Download',
-        title: 'Check and download',
-        why: 'Checked against the network rules on the file you download. Upload it in your ad account and preview it there.',
+        title: 'Download the playable ad',
+        why: 'Upload it in your ad account and preview it there before going live.',
         todo: ['Download the package', 'Upload it in your ad network console and preview it there'],
         cta: 'I downloaded it',
       },
@@ -334,6 +408,38 @@ export function gamePublishPlatform(id: GamePublishPlatformId | undefined): Game
   return GAME_PUBLISH_PLATFORMS.find(platform => platform.id === id);
 }
 
+/**
+ * Playable ad for one network chosen from its own tile: the same steps without the network choice,
+ * named after the network, with its console linked under the package step.
+ */
+export function playableAdPlatform(network: PlayableNetwork): GamePublishPlatform {
+  const base = gamePublishPlatform('playable-ad')!;
+  return {
+    ...base,
+    name: network.short ?? network.name,
+    badge: network.badge,
+    icon: network.icon,
+    steps: base.steps.map(step => {
+      // The network is already chosen by its tile: keep the store links, drop the network choice.
+      if (step.pick) return { ...step, pick: undefined, why: 'Add at least one store link for the download button.' };
+      return step.kind === 'package' && network.console.href
+        ? { ...step, links: [{ label: network.console.label, href: network.console.href }] }
+        : step;
+    }),
+    resultAction: network.console.href ? network.console.label : undefined,
+    resultHref: network.console.href,
+  };
+}
+
+/** The steps the session actually follows: a network picked from its tile skips the network step. */
+export function sessionPublishPlatform(session: { platformId?: GamePublishPlatformId; network?: PlayableNetworkId } | undefined): GamePublishPlatform | undefined {
+  if (session?.platformId === 'playable-ad' && session.network) {
+    const network = playableNetwork(session.network);
+    if (network) return playableAdPlatform(network);
+  }
+  return gamePublishPlatform(session?.platformId);
+}
+
 /** Store links must be https URLs; at least one is needed. */
 export function storeLinkProblem(inputs: Record<string, string>): string | undefined {
   const ios = inputs['iOS App Store link']?.trim();
@@ -344,19 +450,3 @@ export function storeLinkProblem(inputs: Record<string, string>): string | undef
   }
   return undefined;
 }
-
-/** WeChat progress shown in the panel, in order. Names match the steps the Agent guides (one message each). */
-export const WECHAT_STEPS: ReadonlyArray<{ key: WechatStepKey; name: string; later?: boolean; byUser?: boolean }> = [
-  { key: 'account', name: 'Mini Game account', byUser: true },
-  { key: 'appid', name: 'AppID' },
-  { key: 'key', name: 'Upload key' },
-  { key: 'ip', name: 'IP allowlist' },
-  { key: 'port', name: 'Port to Mini Game' },
-  { key: 'preview', name: 'Preview code' },
-  { key: 'upload', name: 'Upload' },
-  { key: 'testers', name: 'Trial version and testers', byUser: true },
-  { key: 'category', name: 'Service category', later: true, byUser: true },
-  { key: 'review', name: 'Review', later: true, byUser: true },
-  { key: 'filing', name: 'Filing (owner only)', later: true, byUser: true },
-  { key: 'release', name: 'Release on WeChat', later: true, byUser: true },
-];

@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DesignError, designProjectsFor } from '../design-projects.ts';
 import { GameError, GameProjects } from '../game-projects.ts';
+import { currentProductId, type ProductId } from '../shared/product-identity.ts';
 import {
   webPublishTargetKinds,
   type WebPublishMode,
@@ -10,6 +11,15 @@ import {
   type WebPublishTargetKind,
 } from '../shared/web-publish.ts';
 import type { WorkspaceStore } from '../workspace.ts';
+import { buildMediaSettingsHandoff } from './media-use.ts';
+import {
+  DEFAULT_SOCIAL_IMAGE_URL,
+  defaultGameShareDescription,
+  escapeHtmlAttr,
+  normalizeSafeOgImage,
+  publishBrandName,
+  sanitizeMetaText,
+} from './web-publish-bundle.ts';
 import { webPublishFor, type WebPublishService } from './web-publish.ts';
 
 const SENSITIVE_PATH_SEGMENTS = new Set([
@@ -48,15 +58,6 @@ function assertSafeLocalSourcePath(resolved: string): void {
 
 const SAFE_GAME_TARGET_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/;
 
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
 function normalizeEmbedHttpsUrl(raw: string | undefined): string | null {
   if (!raw?.trim()) return null;
   try {
@@ -68,15 +69,42 @@ function normalizeEmbedHttpsUrl(raw: string | undefined): string | null {
   }
 }
 
-function renderCloudGameWrapperHtml(embedUrl: string, title: string): string {
-  const safeTitle = escapeHtmlAttr(title);
+export function renderCloudGameWrapperHtml(
+  embedUrl: string,
+  title: string,
+  options: {
+    description?: string;
+    coverImage?: string;
+    product?: ProductId;
+  } = {},
+): string {
+  const product = options.product ?? currentProductId();
+  const brand = publishBrandName(product);
+  const cleanTitle = sanitizeMetaText(title, 140) || brand;
+  const safeTitle = escapeHtmlAttr(cleanTitle);
+  const safeBrand = escapeHtmlAttr(brand);
+  const ogTitle = cleanTitle.endsWith(`· ${brand}`) ? cleanTitle : `${cleanTitle} · ${brand}`;
+  const safeOgTitle = escapeHtmlAttr(ogTitle);
+  const description = sanitizeMetaText(options.description, 240) || defaultGameShareDescription(cleanTitle, product);
+  const safeDescription = escapeHtmlAttr(description);
+  const ogImage = normalizeSafeOgImage(options.coverImage) ?? DEFAULT_SOCIAL_IMAGE_URL;
+  const safeOgImage = escapeHtmlAttr(ogImage);
   const safeUrl = escapeHtmlAttr(embedUrl);
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>${safeTitle} · OpenDesign</title>
+  <title>${safeOgTitle}</title>
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="${safeBrand}" />
+  <meta property="og:title" content="${safeOgTitle}" />
+  <meta property="og:description" content="${safeDescription}" />
+  <meta property="og:image" content="${safeOgImage}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${safeOgTitle}" />
+  <meta name="twitter:description" content="${safeDescription}" />
+  <meta name="twitter:image" content="${safeOgImage}" />
   <style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0c0f; }
     iframe { display: block; width: 100%; height: 100%; border: 0; background: #0b0c0f; }
@@ -98,7 +126,7 @@ function renderCloudGameWrapperHtml(embedUrl: string, title: string): string {
 
 function extractCloudGameWrapperTitle(html: string | null): string | null {
   if (!html) return null;
-  const match = html.match(/<title>([^<]*?)\s+·\s+OpenDesign<\/title>/);
+  const match = html.match(/<title>([^<]*?)\s+·\s+(?:OpenGame|OpenMotion|OpenDesign)<\/title>/);
   if (!match) return null;
   return match[1]
     .replace(/&quot;/g, '"')
@@ -114,6 +142,7 @@ async function ensureCloudGameWrapper(
   embedUrl: string,
   title: string,
   readOnly = false,
+  metadata: { description?: string; coverImage?: string } = {},
 ): Promise<{ dir: string; revision: string; virtualHtml?: string }> {
   if (!SAFE_GAME_TARGET_ID.test(targetId)) {
     throw new Error('INVALID_ARGUMENT: Invalid game targetId');
@@ -121,8 +150,9 @@ async function ensureCloudGameWrapper(
   const wrapperDir = path.join(rootDir, 'web-publish-cache', 'games', targetId);
   const indexFile = path.join(wrapperDir, 'index.html');
   const existing = await readFile(indexFile, 'utf8').catch(() => null);
-  const effectiveTitle = title.trim() || extractCloudGameWrapperTitle(existing) || targetId;
-  const html = renderCloudGameWrapperHtml(embedUrl, effectiveTitle);
+  const existingTitle = extractCloudGameWrapperTitle(existing);
+  const effectiveTitle = (readOnly ? existingTitle || title.trim() : title.trim() || existingTitle) || targetId;
+  const html = renderCloudGameWrapperHtml(embedUrl, effectiveTitle, metadata);
   const revision = createHash('sha256').update(html, 'utf8').digest('hex').slice(0, 16);
   if (readOnly) {
     return { dir: wrapperDir, revision, virtualHtml: html };
@@ -193,8 +223,19 @@ export async function resolveWebPublishTarget(
 
     const validEmbedUrl = normalizeEmbedHttpsUrl(input.embedUrl);
     if (validEmbedUrl) {
-      const explicitTitle = input.title?.trim() || '';
-      const wrapper = await ensureCloudGameWrapper(rootDir, targetId, validEmbedUrl, explicitTitle, input.readOnly === true);
+      const card = localGame?.[1];
+      const explicitTitle = input.title?.trim() || card?.title?.trim() || '';
+      const wrapper = await ensureCloudGameWrapper(
+        rootDir,
+        targetId,
+        validEmbedUrl,
+        explicitTitle,
+        input.readOnly === true,
+        {
+          description: card?.description,
+          coverImage: card?.cover ?? undefined,
+        },
+      );
       return {
         kind: 'game',
         id: targetId,
@@ -236,8 +277,9 @@ export async function resolveWebPublishTarget(
       throw new Error(`NOT_FOUND: Motion project "${targetId}" was not found`);
     }
     const scoped = rootStore.forProject(targetId);
+    const projectDir = scoped.projectDirectory;
     const entryPath = input.filePath?.trim() || 'index.html';
-    const entryStat = await stat(path.join(scoped.directory, entryPath)).catch(() => null);
+    const entryStat = await stat(path.join(projectDir, entryPath)).catch(() => null);
     const sourceRevision = `${project.openedAt ?? project.createdAt ?? 1}:${entryStat?.size ?? 0}:${entryStat?.mtimeMs ?? 0}`;
     return {
       kind: 'motion',
@@ -245,7 +287,7 @@ export async function resolveWebPublishTarget(
       title: input.title?.trim() || project.title || project.id,
       entryPath,
       sourceRevision,
-      sourcePath: scoped.directory,
+      sourcePath: projectDir,
     };
   }
 
@@ -393,12 +435,29 @@ export async function webPublishOperation(
       { targetKind, targetId, sourcePath, filePath, title, embedUrl },
       origin,
     );
-    return await service.publish(resolved, {
-      filePath,
-      workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
-      mode: typeof input.deployMode === 'string' ? (input.deployMode as WebPublishMode) : undefined,
-      name: title,
-    });
+    try {
+      return await service.publish(resolved, {
+        filePath,
+        workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
+        mode: typeof input.deployMode === 'string' ? (input.deployMode as WebPublishMode) : undefined,
+        name: title,
+      });
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      if (raw.startsWith('OPENDESIGN_SIGN_IN_REQUIRED') || (error as { code?: unknown })?.code === 'OPENDESIGN_SIGN_IN_REQUIRED') {
+        const entry = targetKind === 'game'
+          ? 'agent_game_publish_signed_out'
+          : targetKind === 'design'
+            ? 'agent_design_deploy_signed_out'
+            : 'agent_media_signed_out';
+        throw Object.assign(error instanceof Error ? error : new Error(raw), {
+          code: 'OPENDESIGN_SIGN_IN_REQUIRED',
+          applied: false,
+          settingsHandoff: buildMediaSettingsHandoff(entry),
+        });
+      }
+      throw error;
+    }
   }
 
   if (command === 'unpublish') {

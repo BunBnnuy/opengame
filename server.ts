@@ -6,7 +6,7 @@ import { transcriptsFor, closeTranscripts } from './gateway/transcription.ts';
 import { projectArchiveHttp } from './gateway/project-archive-http.ts';
 import { modelMetadata } from './gateway/model-metadata.ts';
 import { assetConversations } from './gateway/asset-chat.ts';
-import { agentRuntimesFor, isHostAllowed, isLocalDirectEnabled, resolvePublicOrigin } from './gateway/agent-runtimes.ts';
+import { agentRuntimesFor, deploymentMode, isHostAllowed, isLocalDirectEnabled, resolvePublicOrigin } from './gateway/agent-runtimes.ts';
 import { renderBridgeInstallPowerShellScript, renderBridgeInstallShellScript, renderStandaloneBridgeScript } from './gateway/agent-bridge-script.ts';
 import { mcpHttpFor } from './gateway/mcp-http.ts';
 import { contentBatchesFor } from './gateway/content-batch.ts';
@@ -19,9 +19,25 @@ import { mapWebPublishError, resolveWebPublishTarget } from './gateway/web-publi
 import { webPublishTargetKinds, type WebPublishMode, type WebPublishTargetKind } from './shared/web-publish.ts';
 import { createAutomationHost } from './gateway/automation-host.ts';
 import { MCP_HTTP_PATH } from './shared/mcp-http.ts';
+import {
+  OPENDESIGN_KERNEL_TOOLS,
+  isAutomationEnabled,
+  isKernelToolName,
+  opendesignAutomationTool,
+  resolveDefaultV2KernelMode,
+} from './shared/opendesign-kernel-tools.ts';
 import { superAgentConversations } from './gateway/super-agent.ts';
+import { searchModels } from './gateway/model-catalog.ts';
 import { collectWorkspaceResources } from './gateway/super-agent-resources.ts';
-import { listTaskWorkspaceEntries, readTaskWorkspaceFile, resolveBrowsableRoots } from './gateway/super-agent-workspace.ts';
+import { pipeline } from 'node:stream/promises';
+import {
+  listTaskWorkspaceEntries,
+  openTaskWorkspaceFile,
+  resolveAuthorizedWorkspaceRoots,
+  superAgentFileRootsFor,
+  workspaceFileMetadata,
+  workspaceFileRange,
+} from './gateway/super-agent-workspace.ts';
 import { assetHttp } from './gateway/asset-http.ts';
 import { capabilityDiscover, capabilityRun, loadCapabilityCatalog, syncCapabilityRemoteConfig } from './gateway/capability-center.ts';
 import { extractRequestReferenceMeta, isMediaTelemetryModality, recordPreGatewayRejection, spatialKindForCapability } from './gateway/media-telemetry.ts';
@@ -31,9 +47,11 @@ import { attachmentDisposition } from './shared/http-header.ts';
 import { isMain } from './shared/entry.ts';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { access, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { repairSnapshotFont } from './shared/export-font-repair.ts';
+import { diagnoseFailedRender, exportLintErrors } from './shared/export-lint-diagnostics.ts';
 import { WorkspaceStore, Conflict, createBlankProject, validateProjectTitle, interruptedExport, trackExportResult } from './workspace.ts';
 import type { ExportJob } from './workspace.ts';
 import { cliPath, ensureRuntime, execute, HYPERFRAMES_VERSION, inspectProject, pluginRoot, runHyperframes, startStudio, stopCommands } from './hyperframes.ts';
@@ -45,7 +63,7 @@ import { templateCatalogFor } from './prism-templates.ts';
 import { upgradeTemplateGuidePage, compactNativeGuideStage, authoredTemplateGuide } from './shared/template-guide.ts';
 import { isEditableTemplate } from './shared/catalog.ts';
 import { proxyStudio, renderDownloadDisposition, serveEditorFile } from './editor-server.ts';
-import { publicTools as mcpTools } from './mcp.ts';
+import { mcpRegistry, publicTools as mcpTools, releaseRegistry } from './mcp.ts';
 import { startOwnedStudio } from './shared/owned-studio.mjs';
 import { sharedEditorEnabled, ensureEditor, editorRequest } from './editor-runtime.ts';
 import { agentGuide, containerIntegration, integrationConfig, integrationHost, type IntegrationInfo } from './shared/integration.ts';
@@ -58,15 +76,27 @@ import { closeLocalAgentsFor, localAgentsFor } from './gateway/local-agents.ts';
 import { WorkspaceBrowser } from './browser.ts';
 import { Phase1Service } from './phase1.ts';
 import { phase1McpCapabilities } from './shared/phase1-tools.ts';
+import { ToolInputError, parseDryRunFlag } from './shared/tool-input-error.ts';
 import { recoverProjectTransactions } from './phase1-versions.ts';
+import { classifyRenderErrno, classifyRenderFailure } from './shared/render-failure.ts';
+import { exportSystemErrorCodes } from './tracking/tool-fields.ts';
 import { verifyExport } from './scripts/verify-export.ts';
 import { createAppTracking, closeTracking, saveTrackingPreference, trackingPreference, trackingLockReason, type OmTracking } from './shared/tracking.ts';
 import { flushCodexSessionTracking, syncActiveCodexThreads } from './shared/codex-session-tracking.ts';
 import { flushHostSessionTracking, syncActiveHostSessions } from './shared/host-session-tracking.ts';
 import { flushSuperAgentSessionTracking } from './shared/super-agent-session-tracking.ts';
 import { studioEvents } from './tracking/events.ts';
-import { configureNativeEnvironment, nativeRuntimeStatus, startNativePreparation, requireNativeRuntime } from './scripts/npm-runtime.mjs';
-import { applySourceUpdate, checkSourceUpdate } from './shared/source-update.ts';
+import {
+  clearNativeRuntimeProbeCache,
+  configureNativeEnvironment,
+  nativeRuntimeStatus,
+  requireNativeRuntime,
+  resolveEffectiveMediaBinaries,
+  startNativePreparation,
+} from './scripts/npm-runtime.mjs';
+import { clearMediaRuntimeProbeCache } from './gateway/asset-probe.ts';
+import { applySourceUpdate, checkSourceUpdate, hasActiveWorkspaceJob, isSourceUpdateApplying, scheduleBackgroundSourceUpdate, SERVER_RUNTIME_FILENAME } from './shared/source-update.ts';
+import { resolveFullAppCommit } from './shared/build-info.ts';
 import { nativeRouteCapability } from './shared/native-runtime.ts';
 import { validPending, uuid } from './tracking/core.ts';
 import { validHostContext, unknownHost, previewTrackingContext } from './tracking/host.ts';
@@ -82,28 +112,46 @@ import { scenarioHttp } from './gateway/scenario-http.ts';
 import { designHttp } from './design-projects.ts';
 
 const sharedStore = new WorkspaceStore();
-export type Service = { trackingHosts?: Map<string, { host: HostContext; createdAt: number }>; diagnostics?: { running: boolean; lastExport: number; events: number; window: number }; studio?: Studio; runtimeRoot?: string; nativeRoot?: string; ffmpeg?: boolean; ffmpegPromise?: Promise<boolean>; poller?: AdaptivePoller; switching?: boolean; studioPort?: number; browser?: WorkspaceBrowser; editorToken?: string; ensureStudio?: (projectId?: string) => Promise<Studio>; launchStudio?: (directory: string, port: number) => Promise<Studio>; phase1?: Phase1Service; phase1Mutation?: Promise<void>; tracking?: OmTracking; localGamePreview?: (id: string, search?: string) => string };
+export type Service = { trackingHosts?: Map<string, { host: HostContext; createdAt: number }>; diagnostics?: { running: boolean; lastExport: number; events: number; window: number }; studio?: Studio; runtimeRoot?: string; nativeRoot?: string; startupCommit?: string; lastActivityAt?: number; ffmpeg?: boolean; ffmpegPromise?: Promise<boolean>; poller?: Pick<AdaptivePoller, 'nudge'>; switching?: boolean; studioPort?: number; browser?: WorkspaceBrowser; editorToken?: string; ensureStudio?: (projectId?: string) => Promise<Studio>; launchStudio?: (directory: string, port: number) => Promise<Studio>; phase1?: Phase1Service; phase1Mutation?: Promise<void>; tracking?: OmTracking; localGamePreview?: (id: string, search?: string) => string };
 const service: Service = {};
 const working = new Set<string>();
 const runningExports = new Map<string, AbortController>();
-const workerInstanceId = crypto.randomUUID();
-const collectorId = crypto.randomUUID();
-let lastQueueTelemetry = 0;
 let lastCodexSessionSync = 0;
 
-async function emitQueueTelemetry(store: WorkspaceStore, tracking?: OmTracking) {
-  if (Date.now() - lastCodexSessionSync >= 60_000) {
-    lastCodexSessionSync = Date.now();
-    void syncActiveCodexThreads(store.directory).catch(() => {});
-    void syncActiveHostSessions(store.directory).catch(() => {});
-  }
-  if (!tracking) return;
-  if (Date.now() - lastQueueTelemetry < 60_000) return;
-  lastQueueTelemetry = Date.now();
-  const job = await store.job().catch(() => null);
-  const queued = job?.state === 'pending' ? 1 : 0, running = job && ['running', 'cancelling'].includes(job.state) ? 1 : 0;
-  tracking.track('queue_snapshot', { instance_id: workerInstanceId, task_type: 'export', queued_count: queued, running_count: running, available_slots: running ? 0 : 1, counts_complete: true }, undefined, 'worker');
-  tracking.track('worker_heartbeat', { collector_id: collectorId, instance_id: workerInstanceId, active: true, queue_count: queued + running }, undefined, 'worker');
+function isPassiveActivityPath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/^\/(?:motion|design)-api(?=\/|$)/, '/api');
+  return normalized === '/api/health'
+    || normalized === '/api/tracking'
+    || normalized === '/api/tracking/preferences'
+    || normalized === '/api/update/status'
+    || normalized === '/api/update/apply';
+}
+
+function touchServerActivity(context: Service): void {
+  context.lastActivityAt = Date.now();
+}
+
+function hasActiveServerWork(store: WorkspaceStore, context: Service): boolean {
+  return runningExports.size > 0
+    || working.size > 0
+    || (context.phase1?.pending ?? 0) > 0
+    || gatewayFor(store, context.tracking).active.size > 0
+    || assetConversations(store).pending > 0
+    || superAgentConversations(store).pending > 0;
+}
+
+async function hasActiveServerOrQueuedWork(store: WorkspaceStore, context: Service): Promise<boolean> {
+  if (hasActiveServerWork(store, context)) return true;
+  const directory = (store.workspaceStore ?? store).directory;
+  return await hasActiveWorkspaceJob(directory).catch(() => false);
+}
+
+// Periodic queue_snapshot and worker_heartbeat telemetry was retired; keep the 60s Codex and host session sync only.
+function syncCodexSessionsIfDue(store: WorkspaceStore) {
+  if (Date.now() - lastCodexSessionSync < 60_000) return;
+  lastCodexSessionSync = Date.now();
+  void syncActiveCodexThreads(store.directory).catch(() => {});
+  void syncActiveHostSessions(store.directory).catch(() => {});
 }
 
 export async function cancelExport(store: WorkspaceStore, projectId: string, jobId: string, tracking = store.tracking) {
@@ -157,7 +205,7 @@ export async function trackExportTerminal(store: WorkspaceStore, final: ExportJo
 }
 
 export async function renderNext(store: WorkspaceStore, runtimeRoot: string, tracking?: OmTracking) {
-  await emitQueueTelemetry(store, tracking);
+  syncCodexSessionsIfDue(store);
   const pending = await store.job();
   const key = store.directory;
   // The tick that renders a job also owns its record, so no tick reconciles work still running in this process.
@@ -165,6 +213,7 @@ export async function renderNext(store: WorkspaceStore, runtimeRoot: string, tra
   working.add(key);
   let job;
   let control: AbortController | undefined;
+  let lintFindings: ExportJob['lintFindings'];
   let failure: ExportFailure = { failureStage: 'lint', failureCode: 'EXPORT_LINT_FAILED' };
   try {
     // A queued job whose deadline passed, or a claimed job whose worker vanished, is closed before claiming.
@@ -183,23 +232,50 @@ export async function renderNext(store: WorkspaceStore, runtimeRoot: string, tra
     const stage = async (value: string, verification?: unknown) => store.lock(async () => {
       const current = await store.job(job!.id);
       if (!current || current.state !== 'running') throw new Error('COMMAND_CANCELLED');
+      if (value !== 'verified') current.stageStartedAt = Date.now();
       current.stage = value; if (verification) current.verification = verification;
       await store.saveJob(current);
     });
     const directory = store.snapshotDirectory(job.id);
     await stage('checking');
-    const lint = await inspectProject(runtimeRoot, directory, 'lint', control.signal);
-    if (lint.exitCode) throw new Error('Hyperframes lint 失败：' + JSON.stringify(lint.result));
+    let lint = await inspectProject(runtimeRoot, directory, 'lint', control.signal);
+    if (lint.exitCode && Array.isArray(lint.result?.findings)
+      && await repairSnapshotFont(runtimeRoot, directory, lint.result.findings, job.compositionPath).catch(() => false)) {
+      lint = await inspectProject(runtimeRoot, directory, 'lint', control.signal);
+    }
+    if (lint.exitCode) {
+      const findings = lint.result?.findings?.filter((entry: { severity: string }) => entry.severity === 'error');
+      if (job.phase1 && findings) lintFindings = exportLintErrors(directory, findings);
+      const finding = findings?.[0];
+      if (findings) failure.ruleCount = findings.length;
+      if (typeof finding?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(finding.code)) failure.checkCode = finding.code;
+      throw new Error('Hyperframes lint 失败：' + JSON.stringify(lint.result));
+    }
     failure = { failureStage: 'output', failureCode: 'EXPORT_OUTPUT_INVALID' };
     const output = store.exportPath(job);
     await mkdir(path.dirname(output), { recursive: true });
     // The service owns this job; a short-lived Agent client must not cancel it.
     failure = { failureStage: 'render', failureCode: 'EXPORT_RENDER_FAILED' };
     await stage('rendering');
-    // Let the engine read the snapshot's exact data-fps (including rational rates).
-    const result = await runHyperframes(runtimeRoot, directory, ['render', '.', ...(job.compositionPath ? ['--composition', job.compositionPath] : []), '--output', output, '--format', 'mp4', '--json'], 25 * 60_000, { HYPERFRAMES_RENDER_DETACHED: '1' }, control.signal);
+    // Let the engine read the snapshot's exact data-fps (including rational rates) and resolve effective FFmpeg/FFprobe binaries.
+    const effectiveMedia = await resolveEffectiveMediaBinaries(pluginRoot).catch(() => null);
+    const renderEnv: NodeJS.ProcessEnv = {
+      HYPERFRAMES_RENDER_DETACHED: '1',
+      ...(effectiveMedia && effectiveMedia.source !== 'none'
+        ? { HYPERFRAMES_FFMPEG_PATH: effectiveMedia.ffmpeg, HYPERFRAMES_FFPROBE_PATH: effectiveMedia.ffprobe }
+        : {}),
+    };
+    const result = await runHyperframes(runtimeRoot, directory, ['render', '.', ...(job.compositionPath ? ['--composition', job.compositionPath] : []), '--output', output, '--format', 'mp4', '--json'], 25 * 60_000, renderEnv, control.signal);
     await writeFile(path.join(store.directory, 'jobs', job.id, 'render.log'), result.stdout + '\n' + result.stderr, { mode: 0o600 });
-    if (result.code) throw new Error('Hyperframes render 失败：' + (result.stderr || result.stdout).slice(-1800));
+    if (result.code) {
+      if (result.signal) failure.terminalSignal = (['SIGKILL', 'SIGTERM', 'SIGINT', 'SIGABRT', 'SIGSEGV'] as const).find(signal => signal === result.signal) ?? 'other';
+      else failure.rendererExitCode = result.code;
+      failure.renderReason = result.signal ? 'process_signalled' : classifyRenderFailure(result.stderr + '\n' + result.stdout);
+      if (job.phase1 && !control.signal.aborted) {
+        lintFindings = await diagnoseFailedRender(runtimeRoot, directory, job.compositionPath ?? 'index.html', control.signal).catch(() => undefined);
+      }
+      throw new Error('Hyperframes render 失败：' + (result.stderr || result.stdout).slice(-1800));
+    }
     // Never label an absent or non-MP4 output as completed, even after exit code 0.
     failure = { failureStage: 'output', failureCode: 'EXPORT_OUTPUT_INVALID' };
     const file = await (await import('node:fs/promises')).open(output, 'r');
@@ -213,8 +289,15 @@ export async function renderNext(store: WorkspaceStore, runtimeRoot: string, tra
       const report = await verifyExport(output, job.expected!, undefined, control.signal);
       await stage('verified', report);
       if (report.status !== 'passed') {
+        const check = report.checks.find(check => check.status === 'failed') ?? report.checks.find(check => check.status === 'not_run');
+        failure.checkCode = check?.name;
+        failure.verificationReason = check?.reason;
+        if (check?.exitCode !== undefined) failure.verificationExitCode = check.exitCode;
+        if (check?.signal) failure.terminalSignal = check.signal;
+        if (check?.systemError) failure.systemError = check.systemError;
         if (report.status === 'blocked') failure.failureCode = 'EXPORT_VERIFICATION_BLOCKED';
-        throw new Error('EXPORT_VERIFICATION_FAILED: ' + JSON.stringify(report.checks));
+        const reason = check ? `${check.name}: ${check.details}` : JSON.stringify(report.checks);
+        throw new Error(`${failure.failureCode}: ${reason}`);
       }
     }
     failure = { failureStage: 'finalize', failureCode: 'EXPORT_FINALIZE_FAILED' };
@@ -223,16 +306,28 @@ export async function renderNext(store: WorkspaceStore, runtimeRoot: string, tra
   } catch (error) {
     if (!job) throw error;
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code && exportSystemErrorCodes.includes(code)) failure.systemError = code;
     if (failure.failureStage === 'render' && code === 'COMMAND_TIMEOUT') failure.failureCode = 'EXPORT_RENDER_TIMEOUT';
+    if (failure.failureStage === 'render' && !failure.renderReason) {
+      failure.renderReason = classifyRenderErrno(code) ?? classifyRenderFailure(error instanceof Error ? error.message : String(error));
+    }
     if (failure.failureStage === 'output' && code === 'ENOENT') failure.failureCode = 'EXPORT_OUTPUT_MISSING';
     await recordDiagnostic(store.directory, { kind: 'export_failed', jobId: job.id, projectId: job.projectId,
       message: error instanceof Error ? error.message : 'Render failed' });
-    await rm(store.exportPath(job), { force: true });
+    // A final-state write can fail after the validated MP4 and per-job record reached disk.
+    if (failure.failureStage !== 'finalize') await rm(store.exportPath(job), { force: true }).catch(() => {});
     const current = await store.job(job.id);
     if (current && ['running', 'cancelling'].includes(current.state)) {
-      try { await store.finishExport(job.id, job.token!, error instanceof Error ? error.message : '渲染失败', failure); }
-      catch {
-        tracking?.track('incident_confirmed', { incident_id: job.id, incident_type: 'other', severity: 'sev1', subject_id: job.id, evidence_ref: 'terminal_persist_failed' }, undefined, 'worker', validHostContext(job.trackingHost) ? job.trackingHost : undefined);
+      try {
+        const finished = await store.finishExport(job.id, job.token!, error instanceof Error ? error.message : '渲染失败', { ...failure, ...(lintFindings && { lintFindings }) });
+        if (finished.state === 'cancelled' && failure.failureStage === 'finalize') await rm(store.exportPath(job), { force: true }).catch(() => {});
+      }
+      catch (persistError) {
+        const errno = (persistError as NodeJS.ErrnoException)?.code;
+        const reason = errno === 'ENOSPC' ? 'out_of_space' : errno === 'ENOENT' ? 'missing_file'
+          : errno === 'EACCES' || errno === 'EPERM' ? 'permission_denied'
+          : persistError instanceof Error && persistError.message === '无效的导出任务凭据' ? 'ownership_changed' : 'unknown';
+        tracking?.track('incident_confirmed', { incident_id: job.id, incident_type: 'other', severity: 'sev1', subject_id: job.id, evidence_ref: 'terminal_persist_failed', persist_reason: reason }, undefined, 'worker', validHostContext(job.trackingHost) ? job.trackingHost : undefined);
       }
     }
   } finally {
@@ -303,21 +398,46 @@ async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promis
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function resolveTrackingHost(context: Service, token: unknown): HostContext | undefined {
+  if (typeof token !== 'string' || !uuid.test(token)) return undefined;
+  const page = context.trackingHosts?.get(token);
+  return page && Date.now() - page.createdAt <= 86_400_000 ? page.host : undefined;
+}
+
 async function invokePhase1WithTracking(
   store: WorkspaceStore,
   context: Service,
   originUrl: string,
   data: { name: string; arguments?: any; trackingHost?: unknown; trackingContext?: string; channel?: unknown },
+  emitUpgradeLinkResult = true,
 ) {
   if (!context.runtimeRoot) throw new Error('RUNTIME_NOT_READY');
+  touchServerActivity(context);
   const phase1 = ensurePhase1(store, context, originUrl);
   const host = validHostContext(data.trackingHost) ? data.trackingHost : unknownHost;
   const channel: 'gui' | 'mcp' = data.channel === 'gui' ? 'gui' : 'mcp';
-  let result = await phase1.call(data.name, data.arguments ?? {}, host, {
-    attributeEntry: Object.hasOwn(data, 'trackingHost'),
-    channel,
-  });
-  if (host.host_agent !== 'unknown' && context.tracking?.enabled() && (result.previewUrl || result.previewHandoff)) {
+  const mcpChannel: 'mcp_stdio' | 'mcp_http' = data.channel === 'mcp_http' ? 'mcp_http' : 'mcp_stdio';
+  let result;
+  try {
+    result = isKernelToolName(data.name)
+      ? await phase1.callKernel(data.name, data.arguments ?? {}, host, {
+          attributeEntry: Object.hasOwn(data, 'trackingHost'),
+          channel,
+          mcpChannel,
+          emitUpgradeLinkResult,
+        })
+      : await phase1.call(data.name, data.arguments ?? {}, host, {
+          attributeEntry: Object.hasOwn(data, 'trackingHost'),
+          channel,
+          mcpChannel,
+          emitUpgradeLinkResult,
+        });
+  } finally {
+    touchServerActivity(context);
+  }
+  // The page context also tells Studio which app opened it so it can preselect that app's Agent.
+  // It stays in memory on this machine; events and sign-in attribution still require tracking consent.
+  if (host.host_agent !== 'unknown' && (result.previewUrl || result.previewHandoff)) {
     const hosts = context.trackingHosts ??= new Map();
     for (const [key, value] of hosts) if (Date.now() - value.createdAt > 86_400_000) hosts.delete(key);
     let token = uuid.test(data.trackingContext) ? data.trackingContext : crypto.randomUUID();
@@ -331,12 +451,18 @@ async function invokePhase1WithTracking(
   return result;
 }
 
-// Legacy callers can send an empty POST. The gateway validates both optional attribution fields.
+// Legacy callers can send an empty POST. The gateway validates optional attribution fields.
 async function accountAttribution(req: IncomingMessage) {
-  if (!req.headers['content-type']?.startsWith('application/json')
-    || (!req.headers['transfer-encoding'] && !Number(req.headers['content-length']))) return {};
-  const body = await input(req, 4096);
-  return { hookId: body?.hookId, entryId: body?.entryId };
+  if (!req.headers['content-type']?.startsWith('application/json')) return {};
+  const body = await input(req, 4096).catch(() => ({}));
+  return {
+    hookId: body?.hookId,
+    entryId: body?.entryId,
+    studioId: body?.studioId,
+    modality: body?.modality,
+    entryFrom: body?.entryFrom,
+    trackingContext: body?.trackingContext,
+  };
 }
 
 function revision(value: unknown): asserts value is string {
@@ -459,25 +585,58 @@ function ensurePhase1(store: WorkspaceStore, context: Service, origin: string) {
 // /api/models forwards refresh=true into provider discovery, which reads stored keys and rewrites caches.
 const sideEffectingGet = [/^\/api\/settings\/account$/, /^\/api\/models$/, /^\/api\/models\/capabilities$/, /^\/api\/project\/status$/,
   /^\/api\/publish\/wechat\/(?:state|preview-image)\//,
-  /^\/api\/brand-kits\/(?:catalog\/)?[^/]+\/(?:cover|favicon)$/];
+  /^\/api\/brand-kits\/(?:catalog\/)?[^/]+\/(?:cover|favicon)$/,
+  /^\/api\/super-agent\/files$/,
+  /^\/api\/super-agent\/file-content$/];
+
+function requestOriginContext(req: IncomingMessage, host: string | undefined) {
+  const protoHeader = Array.isArray(req.headers['x-forwarded-proto']) ? req.headers['x-forwarded-proto'][0] : req.headers['x-forwarded-proto'];
+  const trustForwardedProto = deploymentMode() !== 'local' || Boolean(process.env.MOTION_PUBLIC_ORIGIN?.trim());
+  const proto = protoHeader?.split(',')[0]?.trim().toLowerCase() === 'https' && trustForwardedProto ? 'https' : 'http';
+  const originUrl = new URL(`${proto}://${host || 'localhost'}`).origin;
+  const publicOrigin = resolvePublicOrigin(originUrl);
+  return { proto, originUrl, publicOrigin };
+}
+
+function requestOriginMatches(
+  rawOrigin: string | string[] | undefined,
+  expectedOrigin: string,
+  publicOrigin?: string,
+): boolean {
+  const value = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+  if (typeof value !== 'string' || !value.trim()) return false;
+  try {
+    const parsed = new URL(value.trim()).origin;
+    if (parsed === 'null') return false;
+    return parsed === expectedOrigin || (Boolean(publicOrigin) && parsed === publicOrigin);
+  } catch {
+    return false;
+  }
+}
 
 export async function handler(req: IncomingMessage, res: ServerResponse, store = sharedStore, context = service) {
   res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Cache-Control', 'no-store');
-  if (req.method && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && context.poller) {
-    res.once('finish', () => context.poller?.nudge());
+  const rawPath = (req.url || '/').split('?', 1)[0];
+  if (req.method && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    if (!isPassiveActivityPath(rawPath)) {
+      touchServerActivity(context);
+      res.once('finish', () => touchServerActivity(context));
+    }
+    if (context.poller) {
+      res.once('finish', () => context.poller?.nudge());
+    }
   }
   try {
     const host = req.headers.host;
     if (host && !isHostAllowed(host)) return json(res, 403, { error: '只允许本地访问' });
-    const rawPath = (req.url || '/').split('?', 1)[0];
+    const { proto, originUrl, publicOrigin } = requestOriginContext(req, host);
     if (rawPath === MCP_HTTP_PATH) {
-      const mcpProtoHeader = Array.isArray(req.headers['x-forwarded-proto']) ? req.headers['x-forwarded-proto'][0] : req.headers['x-forwarded-proto'];
-      const mcpProto = mcpProtoHeader?.split(',')[0]?.trim().toLowerCase() === 'https' && (process.env.MOTION_PUBLIC_ORIGIN || process.env.MOTION_DEPLOYMENT_MODE) ? 'https' : 'http';
-      const mcpOrigin = new URL(`${mcpProto}://${host || 'localhost'}`).origin;
+      const kernelMode = resolveDefaultV2KernelMode(process.env);
       await mcpHttpFor(store).handle(req, res, {
         editorToken: context.editorToken,
-        previewOrigin: resolvePublicOrigin(mcpOrigin),
-        invokePhase1: payload => invokePhase1WithTracking(store, context, mcpOrigin, payload),
+        previewOrigin: publicOrigin,
+        env: { ...process.env, OPENDESIGN_MCP_KERNEL: kernelMode },
+        invokePhase1: payload => invokePhase1WithTracking(store, context, originUrl, payload),
       });
       return;
     }
@@ -489,7 +648,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       /^\/(?:motion|design)-api\/triggers\/[a-f0-9-]{36}\/fire$/.test(rawPath)
       && ((typeof req.headers.authorization === 'string' && /^Bearer\s+/i.test(req.headers.authorization))
         || typeof req.headers['x-openmotion-signature'] === 'string');
-    if (!['GET', 'HEAD'].includes(req.method || '') && !isBridgeDaemonRoute && !isTriggerWebhookRoute && (!req.headers.origin || new URL(req.headers.origin).host !== host)) {
+    if (!['GET', 'HEAD'].includes(req.method || '') && !isBridgeDaemonRoute && !isTriggerWebhookRoute && !requestOriginMatches(req.headers.origin, originUrl, publicOrigin)) {
       return json(res, 403, { error: '仅允许当前预览页面发起修改' });
     }
     const projectHeader = req.headers['x-opendesign-project-id'];
@@ -523,14 +682,16 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       }
     }
     if (motionRequest) url.pathname = url.pathname.replace(/^\/(?:motion|design)-api\//, '/api/');
-    const fetchSite = req.headers['sec-fetch-site'];
-    if ((req.method === 'GET' || req.method === 'HEAD') && fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none'
-      && sideEffectingGet.some(pattern => pattern.test(url.pathname))) return json(res, 403, { error: '仅允许当前预览页面读取' });
-    const protoHeader = Array.isArray(req.headers['x-forwarded-proto']) ? req.headers['x-forwarded-proto'][0] : req.headers['x-forwarded-proto'];
-    const proto = protoHeader?.split(',')[0]?.trim().toLowerCase() === 'https' && (process.env.MOTION_PUBLIC_ORIGIN || process.env.MOTION_DEPLOYMENT_MODE) ? 'https' : 'http';
     const editorUrl = `${proto}://${host || 'localhost'}/#project/${store.projectId}`;
-    const originUrl = new URL(editorUrl).origin;
-    const publicOrigin = resolvePublicOrigin(originUrl);
+    const fetchSite = Array.isArray(req.headers['sec-fetch-site']) ? req.headers['sec-fetch-site'][0] : req.headers['sec-fetch-site'];
+    if ((req.method === 'GET' || req.method === 'HEAD') && sideEffectingGet.some(pattern => pattern.test(url.pathname))) {
+      if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return json(res, 403, { error: '仅允许当前预览页面读取' });
+      }
+      if (req.headers.origin !== undefined && !requestOriginMatches(req.headers.origin, originUrl, publicOrigin)) {
+        return json(res, 403, { error: '仅允许当前预览页面读取' });
+      }
+    }
     if (motionRequest && url.pathname.startsWith('/api/agent-runtimes')) {
       const runtimeDir = (store.workspaceStore ?? store).directory;
       const registry = agentRuntimesFor(runtimeDir);
@@ -840,6 +1001,18 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         return json(res, mapped.status, { error: { code: mapped.code, message: mapped.message } });
       }
     }
+    if (motionRequest && url.pathname.startsWith('/api/model-catalog/')) {
+      if (req.method === 'GET' && url.pathname === '/api/model-catalog/search') return json(res, 200, await searchModels(url.searchParams.get('q'), url.searchParams.get('dimension'), url.searchParams.get('cursor')));
+      if (req.method === 'POST' && ['/api/model-catalog/open', '/api/model-catalog/acquire'].includes(url.pathname)) {
+        const data = await input(req, 8192);
+        const conversations = superAgentConversations(store, context.tracking);
+        const { artifact } = url.pathname === '/api/model-catalog/open'
+          ? await conversations.openModelCatalog(data.conversationId, data.query, data.dimension)
+          : await conversations.acquireModel(data.conversationId, data.id);
+        return json(res, 200, { artifact });
+      }
+      return json(res, 405, { error: 'Unsupported model catalog operation' });
+    }
     if (motionRequest && url.pathname.startsWith('/api/super-agent')) {
       const superAgent = superAgentConversations(store, context.tracking);
       if (url.pathname === '/api/super-agent/resources' && req.method === 'GET') {
@@ -909,58 +1082,104 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         else res.end(loaded.buffer);
         return;
       }
+      if (url.pathname === '/api/super-agent/file-roots' && req.method === 'POST') {
+        if (!requestOriginMatches(req.headers.origin, originUrl, publicOrigin)
+          || (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none')) {
+          return json(res, 403, { error: '仅允许当前预览页面登记目录' });
+        }
+        if (!isLocalDirectEnabled()) {
+          return json(res, 403, { error: 'UNAUTHORIZED_FILE_ROOT' });
+        }
+        const data = req.headers['content-type']?.includes('application/json') ? await input(req, 16 * 1024) : {};
+        const authorityDir = (store.workspaceStore ?? store).directory;
+        const registered = await superAgentFileRootsFor(authorityDir).register(data?.workingDir);
+        return json(res, 200, {
+          rootId: registered.rootId,
+          rootKey: registered.rootKey,
+          label: registered.label,
+          expiresAt: registered.expiresAt,
+        });
+      }
       if (url.pathname === '/api/super-agent/files' && req.method === 'GET') {
+        const authorityDir = (store.workspaceStore ?? store).directory;
         const chatId = url.searchParams.get('chatId')?.trim() || undefined;
+        const rootId = url.searchParams.get('rootId')?.trim() || undefined;
         const workingDir = url.searchParams.get('workingDir')?.trim() || undefined;
         const query = url.searchParams.get('query') ?? undefined;
         const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
         const chat = chatId ? await superAgent.get(chatId).catch(() => null) : null;
-        const roots = await resolveBrowsableRoots(
-          (store.workspaceStore ?? store).directory,
+        const { roots } = await resolveAuthorizedWorkspaceRoots({
+          storeDir: authorityDir,
+          chatId,
           chat,
+          rootId,
           workingDir,
-          process.cwd(),
-        );
+          registry: superAgentFileRootsFor(authorityDir),
+          requireScope: false,
+        });
         return json(res, 200, {
-          items: await listTaskWorkspaceEntries(roots, { query, limit }),
+          items: roots.length ? await listTaskWorkspaceEntries(roots, { query, limit, storeDir: authorityDir }) : [],
         });
       }
-      if (url.pathname === '/api/super-agent/file-content' && req.method === 'GET') {
+      if (url.pathname === '/api/super-agent/file-content' && (req.method === 'GET' || (req.method === 'HEAD' && url.searchParams.get('raw') === '1'))) {
+        const authorityDir = (store.workspaceStore ?? store).directory;
         const chatId = url.searchParams.get('chatId')?.trim() || undefined;
+        const rootId = url.searchParams.get('rootId')?.trim() || undefined;
         const workingDir = url.searchParams.get('workingDir')?.trim() || undefined;
         const rootKey = url.searchParams.get('rootKey')?.trim() || '';
         const relPath = url.searchParams.get('path')?.trim() || '';
         const chat = chatId ? await superAgent.get(chatId).catch(() => null) : null;
-        const roots = await resolveBrowsableRoots(
-          (store.workspaceStore ?? store).directory,
+        const { roots, scope } = await resolveAuthorizedWorkspaceRoots({
+          storeDir: authorityDir,
+          chatId,
           chat,
+          rootId,
           workingDir,
-          process.cwd(),
-        );
-        const fileData = await readTaskWorkspaceFile(roots, rootKey, relPath);
-        if (url.searchParams.get('raw') === '1' && fileData.rawBuffer) {
-          res.writeHead(200, {
-            'Content-Type': fileData.mimeType,
-            'Content-Length': fileData.rawBuffer.length,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-          });
-          res.end(fileData.rawBuffer);
-          return;
-        }
-        const resolvedRootKey = fileData.rootKey || rootKey;
-        const previewParams = new URLSearchParams({ rootKey: resolvedRootKey, path: fileData.path, raw: '1' });
-        if (chatId) previewParams.set('chatId', chatId);
-        if (workingDir) previewParams.set('workingDir', workingDir);
-        return json(res, 200, {
-          path: fileData.path,
-          ...(fileData.content !== undefined ? { content: fileData.content } : {}),
-          binary: fileData.binary,
-          sizeBytes: fileData.sizeBytes,
-          mimeType: fileData.mimeType,
-          previewUrl: `/motion-api/super-agent/file-content?${previewParams.toString()}`,
+          registry: superAgentFileRootsFor(authorityDir),
+          requireScope: true,
         });
+        const file = await openTaskWorkspaceFile(roots, rootKey, relPath, { storeDir: authorityDir });
+        try {
+          if (url.searchParams.get('raw') === '1') {
+            const range = req.headers.range === undefined ? undefined : workspaceFileRange(req.headers.range, file.sizeBytes);
+            if (range === null) {
+              res.writeHead(416, { 'Content-Range': `bytes */${file.sizeBytes}`, 'Content-Length': 0 });
+              res.end();
+              return;
+            }
+            const start = range?.start ?? 0;
+            const end = range?.end ?? file.sizeBytes - 1;
+            res.writeHead(range ? 206 : 200, {
+              'Content-Type': file.mimeType,
+              'Content-Length': end - start + 1,
+              'Accept-Ranges': 'bytes',
+              ...(range ? { 'Content-Range': `bytes ${start}-${end}/${file.sizeBytes}` } : {}),
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Content-Security-Policy': "default-src 'none'; sandbox",
+            });
+            if (req.method === 'HEAD' || !file.sizeBytes) res.end();
+            else await pipeline(file.handle.createReadStream({ start, end }), res).catch(() => res.destroy());
+            return;
+          }
+          const previewParams = new URLSearchParams({ rootKey: file.rootKey, path: file.path, raw: '1' });
+          if (file.rootKey.startsWith('registered:') && scope.rootId) {
+            previewParams.set('rootId', scope.rootId);
+          } else if (scope.chatId) {
+            previewParams.set('chatId', scope.chatId);
+          } else if (scope.rootId) {
+            previewParams.set('rootId', scope.rootId);
+          }
+          return json(res, 200, {
+            path: file.path,
+            ...await workspaceFileMetadata(file),
+            sizeBytes: file.sizeBytes,
+            mimeType: file.mimeType,
+            previewUrl: `/motion-api/super-agent/file-content?${previewParams.toString()}`,
+          });
+        } finally {
+          await file.handle.close();
+        }
       }
       if (url.pathname === '/api/super-agent/preferences') {
         if (req.method === 'GET') {
@@ -980,12 +1199,13 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         }
       }
       const saBrowser = url.pathname.match(/^\/api\/super-agent\/chats\/([^/]+)\/browser\/([a-z0-9-]{1,80})(?:\/(events|command|resize|input|inspect|screenshot|console))?$/);
-      if (saBrowser) {
-        const [, chatId, tabId, action] = saBrowser;
-        await superAgent.get(chatId);
+      const saPreviewBrowser = saBrowser ? null : url.pathname.match(/^\/api\/super-agent\/browser\/([a-z0-9-]{1,80})\/([a-z0-9-]{1,80})(?:\/(events|command|resize|input|inspect|screenshot|console))?$/);
+      if (saBrowser || saPreviewBrowser) {
+        const [, sessionKey, tabId, action] = (saBrowser ?? saPreviewBrowser)!;
+        if (saBrowser) await superAgent.get(sessionKey);
         if (!context.runtimeRoot) throw new Error('浏览器服务尚未就绪');
         const browser = context.browser ??= new WorkspaceBrowser(context.runtimeRoot);
-        const browserSession = `sa-${chatId}`;
+        const browserSession = saBrowser ? `sa-${sessionKey}` : `sa-preview-${sessionKey}`;
         if (!action && req.method === 'POST') {
           const data = await input(req);
           return json(res, 200, (await browser.open(browserSession, tabId, data.url, { width: data.width, height: data.height, dpr: data.dpr })).state);
@@ -1029,6 +1249,29 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
           return;
         }
         return json(res, 405, { error: 'Unsupported Super Agent annotation request' });
+      }
+      const saPreviewAnnotations = url.pathname.match(/^\/api\/super-agent\/preview-annotations\/([a-z0-9-]{1,80})(?:\/([a-z0-9-]{1,80}\.png))?$/);
+      if (saPreviewAnnotations) {
+        const [, sessionId, filename] = saPreviewAnnotations;
+        if (!filename && req.method === 'POST') {
+          const data = await input(req, 12 * 1024 * 1024);
+          const rawUrl = typeof data.dataUrl === 'string' ? data.dataUrl : '';
+          const matched = /^data:image\/png;base64,([a-z0-9+/=]+)$/i.exec(rawUrl);
+          if (!matched) throw new Error('无效标注截图格式');
+          const saved = await superAgent.savePreviewAnnotationImage(sessionId, Buffer.from(matched[1], 'base64'));
+          return json(res, 200, {
+            id: saved.id,
+            screenshotUrl: `/motion-api/super-agent/preview-annotations/${encodeURIComponent(sessionId)}/${saved.filename}`,
+            screenshotPath: saved.path,
+          });
+        }
+        if (filename && req.method === 'GET') {
+          const buf = await superAgent.readPreviewAnnotationImage(sessionId, filename);
+          res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=3600' });
+          res.end(buf);
+          return;
+        }
+        return json(res, 405, { error: 'Unsupported Super Agent preview annotation request' });
       }
       const saPreviewSnapshot = url.pathname.match(/^\/api\/super-agent\/chats\/([^/]+)\/preview-snapshot$/);
       if (saPreviewSnapshot) {
@@ -1116,7 +1359,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
               }),
             });
           }
-          if (action === 'stop') return json(res, 200, { conversation: await superAgent.stop(id) });
+          if (action === 'stop') return json(res, 200, { conversation: await superAgent.stop(id, undefined, 'cancelled', { userCancelled: true }) });
           if (action === 'approve') return json(res, 200, { conversation: await superAgent.answer(id, data.approvalId, data.accepted, Boolean(data.alwaysAllow)) });
           if (action === 'compact') return json(res, 200, await superAgent.compact(id));
         }
@@ -1187,23 +1430,67 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       const root = context.nativeRoot ?? pluginRoot;
       if (req.method === 'POST') {
         const data = await input(req, 1024);
-        if (!data || Object.keys(data).length !== 1 || data.retry !== true) return json(res, 400, { error: 'INVALID_RUNTIME_RETRY' });
-        await startNativePreparation(root, true);
+        const keys = data && typeof data === 'object' ? Object.keys(data) : [];
+        const isRetry = keys.length === 1 && data.retry === true;
+        const isRecheck = keys.length === 1 && data.recheck === true;
+        if (!isRetry && !isRecheck) return json(res, 400, { error: 'INVALID_RUNTIME_RETRY' });
+        clearNativeRuntimeProbeCache();
+        clearMediaRuntimeProbeCache();
+        if (isRetry) await startNativePreparation(root, true);
       }
-      return json(res, 200, await nativeRuntimeStatus(root));
+      const status = await nativeRuntimeStatus(root);
+      context.ffmpeg = Boolean(status.capabilities.media);
+      return json(res, 200, status);
     }
     if (motionRequest && url.pathname === '/api/update/status' && req.method === 'GET') {
       if (req.headers['sec-fetch-site'] === 'cross-site') return json(res, 403, { error: 'UPDATE_SCOPE_REJECTED' });
       const root = context.nativeRoot ?? pluginRoot;
       const directory = (store.workspaceStore ?? store).directory;
       const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
-      return json(res, 200, await checkSourceUpdate({ repoRoot: root, dataDirectory: directory, force, automatic: false }));
+      const automatic = url.searchParams.get('automatic') === '1' || url.searchParams.get('automatic') === 'true';
+      const poll = url.searchParams.get('poll') === '1' || url.searchParams.get('poll') === 'true';
+      const statusResult = await checkSourceUpdate({
+        repoRoot: root,
+        dataDirectory: directory,
+        force,
+        automatic,
+        trigger: 'studio_notice',
+        tracking: poll ? undefined : context.tracking,
+        trackingEntrypoint: 'worker',
+      });
+      const updating = await isSourceUpdateApplying(directory).catch(() => false);
+      const liveHead = root === pluginRoot ? resolveFullAppCommit({ rootDir: root }) : undefined;
+      const restartRequired = !updating && Boolean(context.startupCommit && liveHead && liveHead !== context.startupCommit);
+      if (automatic && !poll && !updating && !restartRequired && (statusResult.status === 'update_available' || statusResult.pendingApply)) {
+        void scheduleBackgroundSourceUpdate({
+          repoRoot: root,
+          dataDirectory: directory,
+          trigger: 'studio_notice',
+          restartBackend: true,
+          relaunchOnRestart: true,
+        }).catch(() => {});
+      }
+      return json(res, 200, {
+        ...statusResult,
+        ...(updating ? { updating: true } : {}),
+        ...(restartRequired ? { restartRequired: true, runningCommit: context.startupCommit, currentCommit: liveHead } : {}),
+      });
     }
     if (motionRequest && url.pathname === '/api/update/apply' && req.method === 'POST') {
       if (req.headers['sec-fetch-site'] === 'cross-site') return json(res, 403, { error: 'UPDATE_SCOPE_REJECTED' });
       const root = context.nativeRoot ?? pluginRoot;
       const directory = (store.workspaceStore ?? store).directory;
-      const outcome = await applySourceUpdate({ repoRoot: root, dataDirectory: directory, automatic: false, restartBackend: false });
+      const outcome = await applySourceUpdate({
+        repoRoot: root,
+        dataDirectory: directory,
+        automatic: false,
+        restartBackend: false,
+        skipIfBusy: true,
+        isBusy: () => hasActiveServerOrQueuedWork(store, context),
+        trigger: 'studio_notice',
+        tracking: context.tracking,
+        trackingEntrypoint: 'worker',
+      });
       return json(res, ['failed', 'failed_rolled_back'].includes(outcome.status) ? 500 : 200, {
         ...outcome,
         restartRequired: outcome.updated,
@@ -1222,13 +1509,16 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       return json(res, 200, { enabled: context.tracking?.enabled() ?? false, preference: trackingPreference(directory), locked: reason !== null, reason });
     }
     if (motionRequest && url.pathname === '/api/tracking' && req.method === 'GET') return json(res, 200, { enabled: context.tracking?.enabled() ?? false });
+    // Which app opened this page (codex, claude, ...). Only the closed host bucket is returned.
+    if (motionRequest && url.pathname === '/api/launch-host' && req.method === 'GET') {
+      return json(res, 200, { hostAgent: resolveTrackingHost(context, url.searchParams.get('context'))?.host_agent ?? null });
+    }
     if (motionRequest && url.pathname === '/api/tracking' && req.method === 'POST') {
       if (!context.tracking?.enabled()) return json(res, 200, { accepted: 0, enabled: false });
       const data = await input(req, 64 * 1024);
       if (!data || Object.keys(data).length !== 1 || !Array.isArray(data.events) || data.events.length > 16
         || !data.events.every((event: unknown) => validPending(studioEvents, event) && event.entrypoint === 'studio' && !Object.hasOwn(event, 'host_context'))) return json(res, 400, { error: 'INVALID_TRACKING_BATCH' });
-      const page = context.trackingHosts?.get(url.searchParams.get('context') ?? '');
-      const host = page && Date.now() - page.createdAt <= 86_400_000 ? page.host : unknownHost;
+      const host = resolveTrackingHost(context, url.searchParams.get('context')) ?? unknownHost;
       const statuses = data.events.map((event: object) => context.tracking!.ingest({ ...event, host_context: host }));
       const workRounds = new WorkRounds(store.workspaceStore ?? store, context.tracking);
       await Promise.allSettled(data.events.map((event: any, i: number) =>
@@ -1238,31 +1528,78 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     if (motionRequest && url.pathname === '/api/phase1/call' && req.method === 'POST') {
       const data = await input(req);
       try {
-        const result = await invokePhase1WithTracking(store, context, new URL(editorUrl).origin, data);
         // Preserve metadata only across the local RPC bridge; public HTTP and WebMCP do not record it.
         const rpcBridge = validHostContext(data.trackingHost) && uuid.test(data.trackingContext);
+        const result = await invokePhase1WithTracking(store, context, new URL(editorUrl).origin, data, rpcBridge);
         const { _upgradeLinkResult, ...visible } = result;
         return json(res, 200, rpcBridge ? result : visible);
       }
       catch (error) {
         const message = error instanceof Error ? error.message : 'Tool failed';
         const { error_code, invalid_field, validation_rule } = toolFailureFields(error);
-        return json(res, 400, { error: message, ...(error_code !== 'TOOL_FAILED' ? { code: error_code } : {}),
+        const settingsHandoff = (error as { settingsHandoff?: unknown })?.settingsHandoff;
+        const codexRecovery = (error as { codexRecovery?: unknown })?.codexRecovery;
+        const availableAnimations = (error as { availableAnimations?: string[] })?.availableAnimations;
+        const expectedSchema = (error as { expectedSchema?: unknown })?.expectedSchema;
+        const requiredLockFields = (error as { requiredLockFields?: unknown })?.requiredLockFields;
+        const availableActions = (error as { availableActions?: unknown })?.availableActions;
+        const retrySafe = (error as { retrySafe?: boolean })?.retrySafe;
+        const retryable = typeof (error as { retryable?: unknown })?.retryable === 'boolean'
+          ? (error as { retryable: boolean }).retryable
+          : undefined;
+        const retryAfterMs = typeof (error as { retryAfterMs?: unknown })?.retryAfterMs === 'number'
+          ? (error as { retryAfterMs: number }).retryAfterMs
+          : undefined;
+        const runtimeDetails = (error_code === 'NATIVE_RUNTIME_NOT_READY' || error_code === 'ASSET_MEDIA_RUNTIME_NOT_READY')
+          && (error as { details?: unknown })?.details
+          ? (error as { details: unknown }).details
+          : undefined;
+        const status = error_code === 'REQUEST_ID_CONFLICT'
+          || error_code === 'REQUEST_IN_PROGRESS'
+          || error_code === 'NATIVE_RUNTIME_NOT_READY'
+          || error_code === 'ASSET_MEDIA_RUNTIME_NOT_READY'
+          || message === 'REQUEST_ID_CONFLICT'
+          || message.startsWith('REQUEST_ID_CONFLICT:')
+          || message.startsWith('REQUEST_IN_PROGRESS:')
+          || message.startsWith('NATIVE_RUNTIME_NOT_READY:')
+          || message.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:')
+          ? 409
+          : 400;
+        return json(res, status, { error: message, ...(error_code !== 'TOOL_FAILED' ? { code: error_code } : {}),
+          ...(availableAnimations ? { availableAnimations } : {}),
+          ...(expectedSchema ? { expectedSchema } : {}),
+          ...(requiredLockFields ? { requiredLockFields } : {}),
+          ...(availableActions ? { availableActions } : {}),
+          ...(retrySafe !== undefined ? { retrySafe } : {}),
+          ...(retryable !== undefined ? { retryable } : {}),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          ...(runtimeDetails ? { runtime: runtimeDetails } : {}),
           ...(invalid_field ? { invalid_field, validation_rule } : {}),
-          applied: (error as any)?.applied === false || /^(NATIVE_RUNTIME_NOT_READY|INVALID_|VERSION_CONFLICT|VERSION_NOT_RESTORABLE|VERSION_NOT_FOUND|PROJECT_NOT_|PROJECT_SESSION_|PROJECT_TRASHED|PROJECT_VALIDATION_FAILED|REQUEST_ID_CONFLICT|SESSION_NOT_FOUND|MCP_TOOL_NOT_EXPOSED|EXPORT_NOT_|TEMPLATE_NOT_|WORK_CLOSED|WORK_VERSION_MISMATCH|WORK_GENERATION_UNTRACKED|WORK_ID_CONFLICT|WORK_NOT_FOUND|GENERATION_CONTENT_UNCHANGED|GENERATION_ARTIFACT_INVALID|DUPLICATE_ITEM_ID|ITEM_ID_CONFLICT|DUPLICATE_FILE_PATH|CONFLICTING_FILE_PATHS|SOURCE_BATCH_TOO_LARGE|REVIEW_VERSION_MISMATCH|REVIEW_OBJECT_MISMATCH|PREVIEW_TARGET_MISMATCH)(?::|$)/.test(message) ? false : 'unknown' });
+          ...(settingsHandoff ? { settingsHandoff } : {}),
+          ...(codexRecovery ? { codexRecovery } : {}),
+          applied: (error as any)?.applied === false || /^(OPENDESIGN_SIGN_IN_REQUIRED|CODEX_IMAGE_CIRCUIT_OPEN|ACCOUNT_NOT_ENTITLED|ACCOUNT_SIGNED_OUT|NATIVE_RUNTIME_NOT_READY|ASSET_MEDIA_RUNTIME_NOT_READY|OPTIONS_INVALID|INVALID_|GAME_|VERSION_CONFLICT|VERSION_NOT_RESTORABLE|VERSION_NOT_FOUND|PROJECT_NOT_|PROJECT_SESSION_|PROJECT_TRASHED|PROJECT_VALIDATION_FAILED|REQUEST_ID_CONFLICT|REQUEST_IN_PROGRESS|SESSION_NOT_FOUND|MCP_TOOL_NOT_EXPOSED|EXPORT_NOT_|TEMPLATE_NOT_|WORK_CLOSED|WORK_VERSION_MISMATCH|WORK_GENERATION_UNTRACKED|WORK_ID_CONFLICT|WORK_NOT_FOUND|GENERATION_CONTENT_UNCHANGED|GENERATION_ARTIFACT_INVALID|DUPLICATE_ITEM_ID|ITEM_ID_CONFLICT|DUPLICATE_FILE_PATH|CONFLICTING_FILE_PATHS|SOURCE_BATCH_TOO_LARGE|REVIEW_VERSION_MISMATCH|REVIEW_OBJECT_MISMATCH|PREVIEW_TARGET_MISMATCH|DESTRUCTIVE_DELETE_NOT_ALLOWED|UNKNOWN_STUDIO_ACTION|VERSIONING_NOT_SUPPORTED)(?::|$)/.test(error_code !== 'TOOL_FAILED' ? error_code : message) ? false : 'unknown' });
       }
     }
     if (req.method === 'GET' && ['/api/integration', '/connect/guide', '/connect/config'].includes(url.pathname)) {
       const address = new URL(editorUrl);
       const mcpGateway = mcpHttpFor(store);
+      const kernelMode = resolveDefaultV2KernelMode(process.env);
+      const isV2 = kernelMode === 'v2';
+      const automationEnabled = isV2 && isAutomationEnabled();
+      const legacyMcpTools = releaseRegistry.profile === 'opendesign' ? mcpRegistry('phase1').tools : mcpTools;
+      const activeTools = isV2
+        ? [...OPENDESIGN_KERNEL_TOOLS, ...(automationEnabled ? [opendesignAutomationTool] : [])]
+        : legacyMcpTools;
       const info: IntegrationInfo = {
         ...containerIntegration({
           templateSource: templateCatalogFor(store.directory).source,
           templateEnvironment: templateCatalogFor(store.directory).environment as 'dev' | 'prod',
-          name: 'OpenMotion', version: VERSION, previewUrl: address.origin, dataDirectory: store.directory,
+          kernelMode,
+          mcpProfile: isV2 ? 'opendesign' : 'phase1',
+          name: isV2 ? 'OpenDesign' : 'OpenMotion', version: VERSION, previewUrl: address.origin, dataDirectory: store.directory,
           transport: { type: 'stdio', command: process.execPath, args: ['--experimental-strip-types', path.join(pluginRoot, 'mcp.ts')], cwd: pluginRoot,
-            env: { MOTION_DATA_DIR: store.directory, PORT: address.port || '80', MOTION_TEMPLATE_SOURCE: templateCatalogFor(store.directory).source, ...Object.fromEntries(['MOTION_TEMPLATE_ENV', 'MOTION_TEMPLATE_RESOURCE_ID', 'MOTION_TEMPLATE_LOCALE', 'MOTION_BROWSER_PATH', 'HYPERFRAMES_BROWSER_PATH', 'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH', 'FFMPEG_PATH', 'FFPROBE_PATH'].filter(key => process.env[key]).map(key => [key, process.env[key]!])) } },
-          tools: mcpTools.map(({ name, description }) => ({ name, description })),
+            env: { MOTION_DATA_DIR: store.directory, PORT: address.port || '80', OPENDESIGN_MCP_KERNEL: kernelMode, ...(automationEnabled && process.env.OPENDESIGN_ENABLE_AUTOMATION ? { OPENDESIGN_ENABLE_AUTOMATION: process.env.OPENDESIGN_ENABLE_AUTOMATION } : {}), MOTION_TEMPLATE_SOURCE: templateCatalogFor(store.directory).source, ...Object.fromEntries(['MOTION_TEMPLATE_ENV', 'MOTION_TEMPLATE_RESOURCE_ID', 'MOTION_TEMPLATE_LOCALE', 'MOTION_BROWSER_PATH', 'HYPERFRAMES_BROWSER_PATH', 'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH', 'FFMPEG_PATH', 'FFPROBE_PATH'].filter(key => process.env[key]).map(key => [key, process.env[key]!])) } },
+          tools: activeTools.map(({ name, description }) => ({ name, description })),
         }, process.env.MOTION_CONTAINER_NAME),
         httpTransport: {
           type: 'streamable-http',
@@ -1293,7 +1630,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       return json(res, 200, {
         service: 'motion-preview', protocol: 2, version: VERSION, dataDirectory: store.directory, mcp: phase1McpCapabilities,
         engine: 'hyperframes', engineVersion: HYPERFRAMES_VERSION, editor: 'opendesign-motion', nativeRuntime, ffmpeg: nativeRuntime.managed ? nativeRuntime.capabilities.media : Boolean(context.ffmpeg),
-        ready: Boolean(context.runtimeRoot && (!context.studio || context.studio.alive())), editorReady: Boolean(context.studio?.alive()), activeWork: runningExports.size > 0 || (context.phase1?.pending ?? 0) > 0, studioUrl: context.studio?.alive() ? editorUrl : undefined, nativeStudioUrl: context.studio?.url,
+        ready: Boolean(context.runtimeRoot && (!context.studio || context.studio.alive())), editorReady: Boolean(context.studio?.alive()), activeWork: await hasActiveServerOrQueuedWork(store, context), ...(context.lastActivityAt ? { lastActivityAt: context.lastActivityAt } : {}), studioUrl: context.studio?.alive() ? editorUrl : undefined, nativeStudioUrl: context.studio?.url,
         ...(context.runtimeRoot ? { hyperframesCli: cliPath(context.runtimeRoot), authoringGuide: path.join(context.runtimeRoot, 'node_modules/hyperframes/dist/skills/hyperframes/SKILL.md') } : {}),
       });
     }
@@ -1307,6 +1644,9 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     }
     if (motionRequest && url.pathname.startsWith('/api/settings/')) {
       const gateway = gatewayFor(store, context.tracking);
+      if (!gateway.account.options.track && context.tracking) {
+        gateway.account.options.track = (record, host) => context.tracking?.track('account_sign_in_result', record, undefined, undefined, host);
+      }
       const agents = localAgentsFor(store.directory);
       if (url.pathname === '/api/settings/agents' && req.method === 'GET') return json(res, 200, await agents.list());
       if (url.pathname === '/api/settings/agents/check' && req.method === 'POST') return json(res, 200, await agents.warmup());
@@ -1356,12 +1696,33 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       }
       if (url.pathname === '/api/settings/account' && req.method === 'GET') return json(res, 200, await gateway.account.summary(url.searchParams.get('refresh') === 'true'));
       if (url.pathname === '/api/settings/account/login' && req.method === 'POST') {
-        return json(res, 200, await gateway.account.login(await accountAttribution(req)));
+        const attribution = await accountAttribution(req);
+        const rawHeader = req.headers['x-tracking-context'];
+        const trackingToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)
+          ?? url.searchParams.get('tracking_context')
+          ?? url.searchParams.get('context')
+          ?? attribution.trackingContext;
+        const hostContext = context.tracking?.enabled() ? resolveTrackingHost(context, trackingToken) : undefined;
+        return json(res, 200, await gateway.account.login({
+          hookId: attribution.hookId,
+          entryId: attribution.entryId,
+          studioId: attribution.studioId,
+          modality: attribution.modality,
+          entryFrom: attribution.entryFrom,
+          ...(hostContext ? { hostContext } : {}),
+        }));
       }
       if (url.pathname === '/api/settings/account/cancel' && req.method === 'POST') return json(res, 200, await gateway.account.cancel());
       if (url.pathname === '/api/settings/account/logout' && req.method === 'POST') return json(res, 200, await gateway.account.logout());
       if (url.pathname === '/api/settings/account/subscription' && req.method === 'POST') {
-        return json(res, 200, await gateway.account.openSubscription(undefined, await accountAttribution(req)));
+        const attribution = await accountAttribution(req);
+        return json(res, 200, await gateway.account.openSubscription(undefined, {
+          hookId: attribution.hookId,
+          entryId: attribution.entryId,
+          studioId: attribution.studioId,
+          modality: attribution.modality,
+          entryFrom: attribution.entryFrom,
+        }));
       }
       return json(res, 404, { error: 'Settings endpoint not found' });
     }
@@ -1401,7 +1762,10 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       }
       if (url.pathname === '/api/capabilities/run' && req.method === 'POST') {
         const body = await input(req);
-        const isDryRun = body?.dryRun === true;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ToolInputError('arguments must be an object', 'arguments', 'invalid_type');
+        }
+        const isDryRun = parseDryRunFlag(body.dryRun);
         if (!isDryRun && !context.studio?.alive()) {
           const cap = typeof body?.capabilityId === 'string' ? findCapability(body.capabilityId) : undefined;
           const resolvedModality = isMediaTelemetryModality(cap?.modality)
@@ -1432,12 +1796,20 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     }
     if (motionRequest && (url.pathname.startsWith('/api/models') || url.pathname.startsWith('/api/generations'))) {
       const gateway = gatewayFor(store, context.tracking);
-      if (url.pathname === '/api/models/capabilities' && req.method === 'GET') return json(res, 200, await gateway.status(url.searchParams.get('refresh') === 'true'));
-      if (url.pathname === '/api/models' && req.method === 'GET') return json(res, 200, await gateway.listModels({
-        provider: url.searchParams.get('provider') ?? undefined, modality: url.searchParams.get('modality') ?? undefined,
-        query: url.searchParams.get('query') ?? '', refresh: url.searchParams.get('refresh') === 'true',
-        offset: Number(url.searchParams.get('offset') ?? 0), limit: Number(url.searchParams.get('limit') ?? 100),
-      }));
+      if (url.pathname === '/api/models/capabilities' && req.method === 'GET') {
+        const result = await gateway.status(url.searchParams.get('refresh') === 'true');
+        res.setHeader('X-Gateway-Catalog-Version', String(gateway.catalogVersion));
+        return json(res, 200, result);
+      }
+      if (url.pathname === '/api/models' && req.method === 'GET') {
+        const result = await gateway.listModels({
+          provider: url.searchParams.get('provider') ?? undefined, modality: url.searchParams.get('modality') ?? undefined,
+          query: url.searchParams.get('query') ?? '', refresh: url.searchParams.get('refresh') === 'true',
+          offset: Number(url.searchParams.get('offset') ?? 0), limit: Number(url.searchParams.get('limit') ?? 100),
+        });
+        res.setHeader('X-Gateway-Catalog-Version', String(gateway.catalogVersion));
+        return json(res, 200, result);
+      }
       const reference = url.pathname.match(/^\/api\/models\/providers\/([a-z0-9-]+)\/reference$/);
       if (reference && req.method === 'GET' && (isMediaProvider(reference[1]) || reference[1] === 'account' || reference[1] === 'compatible')) {
         const guide = await getWorkflow(registeredProvider(reference[1])?.reference ?? 'compatible', 'media');
@@ -1471,7 +1843,11 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         }
         return json(res, 202, { job: await gateway.submit(await input(req), undefined, { entrySurface: 'studio' }) });
       }
-      if (url.pathname === '/api/generations' && req.method === 'GET') return json(res, 200, { jobs: (await gateway.listJobs(url.searchParams.get('projectId') ?? undefined)).slice(0, 50) });
+      if (url.pathname === '/api/generations' && req.method === 'GET') {
+        const jobs = (await gateway.listJobs(url.searchParams.get('projectId') ?? undefined)).slice(0, 50);
+        res.setHeader('X-Gateway-Catalog-Version', String(gateway.catalogVersion));
+        return json(res, 200, { jobs });
+      }
       const generation = url.pathname.match(/^\/api\/generations\/([a-f0-9-]+)(\/cancel)?$/);
       if (generation && req.method === 'GET' && !generation[2]) return json(res, 200, { job: await gateway.getJob(generation[1]) });
       if (generation && req.method === 'POST' && generation[2]) return json(res, 200, { job: await gateway.cancel(generation[1], { source: 'studio' }) });
@@ -1641,16 +2017,45 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     if (res.headersSent) res.destroy();
     else {
       const message = error instanceof Error ? error.message : '操作失败';
+      const runtimeErrorCode = (error as any).code === 'NATIVE_RUNTIME_NOT_READY'
+        || (error as any).code === 'ASSET_MEDIA_RUNTIME_NOT_READY'
+        || message.startsWith('NATIVE_RUNTIME_NOT_READY:')
+        || message.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:')
+        ? ((error as any).code || (message.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:') ? 'ASSET_MEDIA_RUNTIME_NOT_READY' : 'NATIVE_RUNTIME_NOT_READY'))
+        : undefined;
       const status =
-        message === 'CONVERSATION_NOT_FOUND'
+        message === 'UNAUTHORIZED_FILE_ROOT'
+          ? 403
+          : message === 'CONVERSATION_NOT_FOUND'
         || message === 'UPLOAD_NOT_FOUND'
         || message === 'FILE_NOT_FOUND'
         || message === 'FILE_ROOT_NOT_FOUND'
           ? 404
-          : message === 'REQUEST_ID_CONFLICT' || error instanceof Conflict || (error as any).code === 'NATIVE_RUNTIME_NOT_READY'
+          : message === 'REQUEST_ID_CONFLICT'
+            || message.startsWith('REQUEST_ID_CONFLICT:')
+            || message.startsWith('REQUEST_IN_PROGRESS:')
+            || error instanceof Conflict
+            || Boolean(runtimeErrorCode)
             ? 409
             : 400;
-      json(res, status, { error: message, ...((error as any).code === 'NATIVE_RUNTIME_NOT_READY' ? { code: (error as any).code, applied: false, runtime: (error as any).details } : {}) });
+      const structuredErrorCode = (error as { code?: unknown })?.code;
+      json(res, status, {
+        error: message,
+        ...(error instanceof ToolInputError
+          ? { code: error.code, invalid_field: error.invalid_field, validation_rule: error.validation_rule }
+          : structuredErrorCode === 'ACCOUNT_NOT_ENTITLED' || structuredErrorCode === 'ACCOUNT_SIGNED_OUT'
+            ? { code: structuredErrorCode }
+            : {}),
+        ...(runtimeErrorCode
+          ? {
+              code: runtimeErrorCode,
+              applied: false,
+              ...(typeof (error as any).retryable === 'boolean' ? { retryable: (error as any).retryable } : {}),
+              ...(typeof (error as any).retryAfterMs === 'number' ? { retryAfterMs: (error as any).retryAfterMs } : {}),
+              ...((error as any).details ? { runtime: (error as any).details } : {}),
+            }
+          : {}),
+      });
     }
   }
 }
@@ -1684,16 +2089,13 @@ export async function startServer(store = sharedStore, port = Number(process.env
   const context: Service = {
     runtimeRoot,
     nativeRoot: pluginRoot,
+    startupCommit: resolveFullAppCommit({ rootDir: pluginRoot }),
     studioPort: !port || port === 65535 ? 4174 : port + 1,
     editorToken: options.editorToken,
     tracking,
   };
-  const ffmpegPromise = execute(
-    process.env.HYPERFRAMES_FFMPEG_PATH || process.env.FFMPEG_PATH || 'ffmpeg',
-    ['-version'],
-    pluginRoot,
-    5000,
-  )
+  const ffmpegPromise = resolveEffectiveMediaBinaries(pluginRoot)
+    .then(effective => execute(effective.ffmpeg, ['-version'], pluginRoot, 5000))
     .then(r => {
       const ok = r.code === 0;
       context.ffmpeg = ok;
@@ -1757,10 +2159,11 @@ export async function startServer(store = sharedStore, port = Number(process.env
     server.once('close', localGamePreview.close);
   }
   const gateway = gatewayFor(store, context.tracking);
-  gateway.account.options.track = record => context.tracking?.track('account_sign_in_result', record);
+  gateway.account.options.track = (record, host) => context.tracking?.track('account_sign_in_result', record, undefined, undefined, host);
   // `node --test` runs use synthetic connectors; skip the real installation there. Closing the service stops an unfinished one.
   if (!process.env.NODE_TEST_CONTEXT) gateway.account.prefetch();
   let warmupTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined;
   if (!process.env.NODE_TEST_CONTEXT && isLocalDirectEnabled()) {
     warmupTimer = setTimeout(() => {
       warmupTimer = undefined;
@@ -1768,12 +2171,60 @@ export async function startServer(store = sharedStore, port = Number(process.env
     }, 1800);
     warmupTimer.unref();
   }
+  const updateDataDir = (store.workspaceStore ?? store).directory;
+  const serverRuntimeFile = path.join(updateDataDir, SERVER_RUNTIME_FILENAME);
+  // Register directly launched servers (e.g. npm run dev, desktop sidecar) so detached
+  // background updaters can probe /api/health for activeWork and idle cooldown.
+  const writeServerRuntimeRegistration = async () => {
+    try {
+      await mkdir(updateDataDir, { recursive: true });
+      const tmp = `${serverRuntimeFile}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(
+        tmp,
+        JSON.stringify({ port: portInUse, pid: process.pid, dataDirectory: updateDataDir, startedAt: Date.now() }),
+        { mode: 0o600 },
+      );
+      await rename(tmp, serverRuntimeFile);
+    } catch {
+      // Best-effort discovery file; never block server startup.
+    }
+  };
+  await writeServerRuntimeRegistration();
+  if (!process.env.NODE_TEST_CONTEXT) {
+    autoUpdateTimer = setTimeout(() => {
+      autoUpdateTimer = undefined;
+      void (async () => {
+        if (await hasActiveServerOrQueuedWork(store, context)) return;
+        await scheduleBackgroundSourceUpdate({
+          repoRoot: pluginRoot,
+          dataDirectory: updateDataDir,
+          trigger: 'server_startup',
+          restartBackend: true,
+          relaunchOnRestart: true,
+        });
+      })().catch(() => {});
+    }, 3_000);
+    autoUpdateTimer.unref();
+  }
   let lastTriggerTick = 0;
+  let lastAutoUpdateTick = Date.now();
   const triggerHost = createAutomationHost({
     store: store.workspaceStore ?? store,
     origin: () => origin,
     phase1: () => ensurePhase1(store, context, origin),
     runtimeRoot,
+  });
+  // A model, transcript or automation tick can wait on a remote service. Keep
+  // claiming exports independently so that an unrelated tick cannot starve them.
+  const renderPoller = new AdaptivePoller({
+    activeIntervalMs: 500,
+    idleIntervalsMs: [1500, 3500, 5000],
+    unref: true,
+    run: async () => {
+      await renderNext(store, runtimeRoot, context.tracking);
+      return runningExports.size > 0;
+    },
+    onError: error => console.error('Export queue could not be processed', error),
   });
   const poller = new AdaptivePoller({
     activeIntervalMs: 500,
@@ -1782,7 +2233,6 @@ export async function startServer(store = sharedStore, port = Number(process.env
     run: async () => {
       let triggeredCount = 0;
       await Promise.allSettled([
-        renderNext(store, runtimeRoot, context.tracking).catch(error => console.error(error.message)),
         gateway.tick().catch(() => console.error('Model gateway queue could not be processed')),
         transcriptsFor(store).tick().catch(() => console.error('Transcription queue could not be processed')),
         (async () => {
@@ -1791,11 +2241,24 @@ export async function startServer(store = sharedStore, port = Number(process.env
             triggeredCount = await triggersFor(store).tick(triggerHost).catch(() => 0);
           }
         })(),
+        (async () => {
+          if (!process.env.NODE_TEST_CONTEXT && Date.now() - lastAutoUpdateTick >= 60 * 60 * 1000 && !(await hasActiveServerOrQueuedWork(store, context))) {
+            lastAutoUpdateTick = Date.now();
+            await scheduleBackgroundSourceUpdate({
+              repoRoot: pluginRoot,
+              dataDirectory: updateDataDir,
+              trigger: 'server_idle',
+              restartBackend: true,
+              relaunchOnRestart: true,
+            }).catch(() => {});
+          }
+        })(),
       ]);
       return working.size > 0 || runningExports.size > 0 || gateway.active.size > 0 || triggeredCount > 0;
     },
   });
-  context.poller = poller;
+  context.poller = { nudge() { renderPoller.nudge(); poller.nudge(); } };
+  renderPoller.start();
   poller.start();
 
   const rootDir = (store.workspaceStore ?? store).directory;
@@ -1803,6 +2266,9 @@ export async function startServer(store = sharedStore, port = Number(process.env
     server,
     get activeToolCalls() {
       return (context.phase1?.pending ?? 0) + assetConversations(store).pending + superAgentConversations(store).pending;
+    },
+    get lastActivityAt() {
+      return context.lastActivityAt;
     },
     openProject: async (projectId: string) =>
       openProject(store, context, origin, (await store.get()).revision, { projectId }, store.projectId),
@@ -1830,10 +2296,15 @@ export async function startServer(store = sharedStore, port = Number(process.env
       };
     },
     close: async () => {
+      renderPoller.stop();
       poller.stop();
       if (warmupTimer) {
         clearTimeout(warmupTimer);
         warmupTimer = undefined;
+      }
+      if (autoUpdateTimer) {
+        clearTimeout(autoUpdateTimer);
+        autoUpdateTimer = undefined;
       }
       for (const controller of runningExports.values()) {
         controller.abort();
@@ -1852,8 +2323,19 @@ export async function startServer(store = sharedStore, port = Number(process.env
       closeLocalAgentsFor(rootDir);
       closeWebPublishFor(rootDir);
       closeDesignDeployFor(rootDir);
-      server.closeAllConnections();
       server.close();
+      server.closeAllConnections();
+      localGamePreview?.close();
+      await (async () => {
+        try {
+          const current = JSON.parse(await readFile(serverRuntimeFile, 'utf8'));
+          if (current?.pid === process.pid && current?.port === portInUse) {
+            await rm(serverRuntimeFile, { force: true });
+          }
+        } catch {
+          // Ignore missing or overwritten registration.
+        }
+      })();
       await context.studio?.close();
       await Promise.allSettled([
         closeTracking(context.tracking),

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { escapeRegex } from "./utils/regex";
 import { getHistoryShortcutLabel } from "./utils/historyShortcuts";
 import { settingsSectionLabel } from "./motion/settingsMeta";
-import { LAZY_PAGE_MODULE_PATHS } from "./router/lazyPages";
+import { LAZY_PAGE_MODULE_PATHS, resolveInitialRoutePreloadKey } from "./router/lazyPages";
 import { readWorkspacePage } from "./motion/workspacePageRouting";
 import {
   isWorkspacePageOpen,
@@ -127,6 +127,7 @@ describe("Studio entry shell dependency boundary", () => {
     const forbiddenExternals = [
       "@hyperframes/parsers",
       "@babel/parser",
+      "@phosphor-icons/react",
       "recast",
       "esprima",
       "acorn",
@@ -142,6 +143,26 @@ describe("Studio entry shell dependency boundary", () => {
       "utils/studioHelpers.ts",
       "i18n/sourceCatalog.ts",
       "i18n/skill-library/index.ts",
+      "motion/skills.css",
+      "motion/assets.css",
+      "motion/sceneDiscovery.css",
+      "motion/WorkspaceSearch.tsx",
+      "motion/workspace-search.css",
+      "motion/skillCatalog.ts",
+      "motion/cinemaTemplates.ts",
+      "motion/sceneShowcase.ts",
+      "motion/modelHubs.ts",
+      "../../shared/scenarios.ts",
+      "../../shared/black-friday-collection.ts",
+      "../../shared/community-games.ts",
+      "../../shared/webmcp-tools.ts",
+      "../../packages/design-system/studio.css",
+      "../../packages/design-system/studio/editor-workspace.css",
+      "../../packages/design-system/studio/mcp.css",
+      "../../packages/design-system/studio/discovery.css",
+      "../../packages/design-system/studio/media-detail.css",
+      "../../packages/design-system/studio/audio-assets.css",
+      "../../packages/design-system/icons.svg",
       ...LAZY_PAGE_MODULE_PATHS,
     ];
     for (const rel of forbiddenEditorModules) {
@@ -149,6 +170,10 @@ describe("Studio entry shell dependency boundary", () => {
       expect(existsSync(fullPath), `guarded module must exist: ${rel}`).toBe(true);
       expect(graph.files.has(fullPath), `main.tsx must not statically import ${rel}`).toBe(false);
     }
+
+    // Keep Tailwind v4 scanning production sources only, never *.test.{ts,tsx} fixtures.
+    const studioCss = readFileSync(path.resolve(studioSrcDir, "styles/studio.css"), "utf8");
+    expect(studioCss).toContain('@source not "../**/*.test.{ts,tsx}";');
 
     // Ensure no raw Studio i18n locale JSON files or per-locale virtual bundles are statically pulled into main.tsx.
     const i18nDir = path.resolve(studioSrcDir, "i18n") + path.sep;
@@ -172,6 +197,36 @@ describe("Studio entry shell dependency boundary", () => {
     const graph = collectStaticImportGraph(breadcrumb);
     expect(graph.files.has(path.resolve(studioSrcDir, "motion/settingsMeta.ts"))).toBe(true);
     expect(graph.files.has(settingsCenter)).toBe(false);
+  });
+
+  it("keeps SuperAgentWorkspace initial landing decoupled from chat timeline, lightbox, and gamePublishStore", () => {
+    const entry = path.resolve(studioSrcDir, "super-agent/SuperAgentWorkspace.tsx");
+    const graph = collectStaticImportGraph(entry);
+    for (const rel of [
+      "super-agent/ExecutionTimeline.tsx",
+      "super-agent/SupportingAssetsSection.tsx",
+      "super-agent/ChangedFilesTree.tsx",
+      "super-agent/gamePublish/gamePublishStore.ts",
+      "super-agent/gamePublish/gamePackage.ts",
+    ]) {
+      const fullPath = path.resolve(studioSrcDir, rel);
+      expect(existsSync(fullPath), `guarded module must exist: ${rel}`).toBe(true);
+      expect(graph.files.has(fullPath), `SuperAgentWorkspace must not statically import ${rel}`).toBe(false);
+    }
+  });
+
+  it("keeps ExploreStudios decoupled from heavy ModelHub showcase catalogs", () => {
+    const explore = path.resolve(studioSrcDir, "motion/ExploreStudios.tsx");
+    const graph = collectStaticImportGraph(explore);
+    expect(graph.files.has(path.resolve(studioSrcDir, "motion/ExploreBlackFridayHero.tsx"))).toBe(true);
+    expect(graph.files.has(path.resolve(studioSrcDir, "motion/ExploreBlackFridaySpotlight.tsx"))).toBe(true);
+    for (const heavyModule of [
+      "motion/modelHubs.ts",
+      "motion/gemini4Videos.ts",
+      "motion/model-hubs/curatedCases.ts",
+    ]) {
+      expect(graph.files.has(path.resolve(studioSrcDir, heavyModule)), `ExploreStudios must not statically import ${heavyModule}`).toBe(false);
+    }
   });
 
   it("captures side-effect imports and resolves bundler .js -> .ts/.tsx specifiers", () => {
@@ -199,6 +254,49 @@ describe("Studio entry shell dependency boundary", () => {
         "./propertyPanelAudioFxGroup.js",
       ),
     ).toBe(path.resolve(studioSrcDir, "components/editor/propertyPanelAudioFxGroup.tsx"));
+  });
+
+  it("keeps lightweight routingMeta in parity with canonical showcase catalogs", async () => {
+    const routingMeta = await import("./motion/routingMeta");
+    const [
+      { cinemaTemplates },
+      { modelHubs },
+      { scenarioCategories, scenarioDefinitions },
+      { scenarioStudio },
+      { blackFridaySkillIds },
+      { sceneExamples },
+    ] = await Promise.all([
+      import("./motion/cinemaTemplates"),
+      import("./motion/modelHubs"),
+      import("../../shared/scenarios"),
+      import("./scenario/scenarioStudios"),
+      import("../../shared/black-friday-collection"),
+      import("./motion/sceneShowcase"),
+    ]);
+
+    expect(routingMeta.CINEMA_TEMPLATE_SCENES).toEqual(
+      Object.fromEntries(cinemaTemplates.map((tpl) => [tpl.id, tpl.scene])),
+    );
+    expect(routingMeta.MODEL_HUB_LATEST_MODELS).toEqual(
+      Object.fromEntries(modelHubs.map((hub) => [hub.id, hub.latestModel])),
+    );
+    expect(routingMeta.SCENARIO_CATEGORY_IDS).toEqual(scenarioCategories.map((c) => c.id));
+    expect(routingMeta.SCENARIO_ROUTING_META).toEqual(
+      scenarioDefinitions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        studioTitle: scenarioStudio(s.id).title,
+        studioZhTitle: scenarioStudio(s.id).zhTitle,
+        steps: s.steps.map((st) => st.id),
+      })),
+    );
+    expect(routingMeta.BLACK_FRIDAY_SKILL_IDS).toEqual(blackFridaySkillIds);
+    expect(routingMeta.MEGA_MENU_DEMO_POSTERS).toEqual({
+      "text-to-image": sceneExamples["text-to-image"][0].poster,
+      "text-to-video": sceneExamples["text-to-video"][0].poster,
+      "image-to-video": sceneExamples["image-to-video"][0].poster,
+      "video-camera-control": sceneExamples["video-camera-control"][0].poster,
+    });
   });
 
   it("preserves extracted lightweight shell helper behavior", () => {
@@ -258,5 +356,28 @@ describe("workspace route registry", () => {
     const mcp = readWorkspacePage("?page=mcp");
     expect(resolveActiveWorkspaceRoute(mcp, { templatesPage: false, standaloneMcp: true }).id).toBe("mcp");
     expect(resolveNavTrackingPage(mcp, { templatesPage: false, standaloneMcp: true })).toBe("mcp");
+  });
+
+  it("maps initial URLs to the exact lazy page chunk rendered by RouteViewport", () => {
+    expect(resolveInitialRoutePreloadKey("/", "")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/agent", "?mode=game")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/", "?page=agent")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/", "?page=api")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/game", "")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/studios/game", "")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/", "?page=game")).toBe("agent");
+    expect(resolveInitialRoutePreloadKey("/explore", "")).toBe("explore");
+    expect(resolveInitialRoutePreloadKey("/design/projects", "")).toBe("design");
+    expect(resolveInitialRoutePreloadKey("/design/projects/proj-1", "")).toBe("designEditor");
+    expect(resolveInitialRoutePreloadKey("/cinema", "")).toBe("cinema");
+    expect(resolveInitialRoutePreloadKey("/cinema/text-to-video", "")).toBe("creative");
+    expect(resolveInitialRoutePreloadKey("/", "", "#project/p1")).toBeNull();
+    expect(resolveInitialRoutePreloadKey("/", "?templates=1")).toBeNull();
+    expect(resolveInitialRoutePreloadKey("/", "?hostChrome=1")).toBeNull();
+    expect(resolveInitialRoutePreloadKey("/assets", "")).toBe("assets");
+    expect(resolveInitialRoutePreloadKey("/studios/ads", "")).toBe("scenarioHub");
+    expect(resolveInitialRoutePreloadKey("/", "?page=ads")).toBe("scenarioHub");
+    expect(resolveInitialRoutePreloadKey("/settings/general", "")).toBe("settings");
+    expect(resolveInitialRoutePreloadKey("/mcp-setup", "")).toBe("mcp");
   });
 });

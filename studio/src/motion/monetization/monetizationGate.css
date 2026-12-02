@@ -1,9 +1,10 @@
 /* Monetization gate dialog: uses packages/design-system tokens only (Paper Light & Studio Dark). */
 
+/* Above POPUP_LAYER (z-200) so open popovers or model pickers never cover the gate modal. */
 .om-mg-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: 210;
   background: var(--motion-overlay);
 }
 
@@ -12,7 +13,7 @@
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  z-index: 121;
+  z-index: 211;
   width: min(460px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   display: flex;

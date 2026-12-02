@@ -182,12 +182,14 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   badge,
   brandedFallback = false,
   active = true,
+  playOnHover = true,
 }: {
   src: string;
   title: string;
   badge?: string;
   brandedFallback?: boolean;
   active?: boolean;
+  playOnHover?: boolean;
 }) {
   const instanceId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
@@ -332,13 +334,13 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
     }
     updateThumbSlotHover(instanceId, play);
     try {
-      iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play }, '*');
+      iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play: play && playOnHover }, '*');
     } catch { /* ignore */ }
   };
 
   const handleIframeLoad = () => {
     if (!waitForReady) setLoaded(true);
-    if (hoveredRef.current) {
+    if (hoveredRef.current && playOnHover) {
       try {
         iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play: true }, '*');
       } catch { /* ignore */ }
@@ -355,21 +357,23 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
     >
       {!loaded && (brandedFallback ? <CoverPlaceholder fill /> : <Skeleton className="om-design-thumb-skeleton" />)}
       {shouldMount && (
-        <iframe
-          ref={iframeRef}
-          title={title}
-          src={thumbSrc}
-          loading="lazy"
-          sandbox="allow-scripts"
-          tabIndex={-1}
-          onLoad={handleIframeLoad}
-          style={{
-            width: VIRTUAL_WIDTH,
-            height: VIRTUAL_HEIGHT,
-            transform: `scale(${scale})`,
-            opacity: loaded ? 1 : 0,
-          }}
-        />
+        <div className="om-design-thumb-art">
+          <iframe
+            ref={iframeRef}
+            title={title}
+            src={thumbSrc}
+            loading="lazy"
+            sandbox="allow-scripts"
+            tabIndex={-1}
+            onLoad={handleIframeLoad}
+            style={{
+              width: VIRTUAL_WIDTH,
+              height: VIRTUAL_HEIGHT,
+              transform: `scale(${scale})`,
+              opacity: loaded ? 1 : 0,
+            }}
+          />
+        </div>
       )}
       {badge && <span className="om-design-thumb-badge">{badge}</span>}
     </div>

@@ -1,6 +1,5 @@
 import type { LibraryGeneration } from './asset-library.ts';
 import type { GenerationOptions } from './generation-options.ts';
-import { isSfxModel } from './audio-kind.ts';
 import { openDesignImageReferenceCap } from './opendesign-models.ts';
 import type {
   MediaGenerationAccountPlan,
@@ -18,6 +17,8 @@ export type Model = {
   id: string; provider: ProviderId; modelId: string; label: string; modality: Modality;
   source: 'builtin' | 'live' | 'custom'; mode: string;
   defaults?: Record<string, unknown>; description?: string;
+  /** Provider-published routing tags (e.g. `fast`, `budget`, `high_quality`, `multi_reference`, `1080p`, `long_duration`). */
+  recommendedCapabilities?: string[];
   /** Cloud: true/false is explicit provider evidence; absent means editing capability is unknown. */
   supportsImageReference?: boolean;
   /** Most input images the provider accepts: edit references for images, a first frame for video. */
@@ -28,9 +29,17 @@ export type Model = {
   generationOptions?: GenerationOptions;
 };
 export type Agent = { id: string; label: string; installed: boolean; authenticated: boolean;
-  imageGeneration: boolean; available: boolean; reason: string };
+  imageGeneration: boolean; available: boolean; reason: string;
+  /** True when local CLI status detection timed out under load instead of reporting a definitive unavailable state. */
+  probeTimedOut?: boolean };
 /** Advisory hints for signed-in accounts only; absent for signed-out or expired sessions. */
-export type AccountMediaEntitlement = { mediaEntitlement: 'included' | 'not-included' | 'unknown'; plan?: string; hasBalance?: boolean };
+export type AccountMediaEntitlement = {
+  mediaEntitlement: 'included' | 'not-included' | 'unknown';
+  plan?: string;
+  hasBalance?: boolean;
+  /** Live account model IDs explicitly returned by the server's per-user catalog on a `not-included` plan (e.g. Go-entitled MAGI-2). */
+  entitledModelIds?: string[];
+};
 export type ProviderState = { id: ProviderId; label: string; enabled: boolean; configured: boolean;
   available: boolean; credentialSource: 'stored' | 'environment' | 'local-agent' | 'account' | 'none';
   verification: 'unverified' | 'verified' | 'rejected'; reason: string; checkedAt?: number; baseUrl?: string } & Partial<AccountMediaEntitlement>;
@@ -65,10 +74,24 @@ export type GenerationJob = { id: string; projectId?: string; library?: LibraryG
   result?: Record<string, unknown>;
   /** Cloud confirmed failure/cancellation; polling cannot recover this task. */
   remoteTerminal?: boolean;
+  /** Earliest timestamp (ms) when a cooled-down queued job may be claimed again. */
+  nextAttemptAt?: number;
+  /** Number of automatic bounded requeues after confirmed server-busy / rate-limit rejections. */
+  busyRequeueCount?: number;
+  /** Timestamp (ms) when the current bounded busy-requeue window started. */
+  busyRequeueStartedAt?: number;
+  /** Cumulative busy-attempt execution + backoff delay (ms) consumed by this job's own server-busy retries (excludes local queue wait behind other jobs). */
+  busyRequeueBudgetMs?: number;
+  /** Timestamp (ms) when the current queued interval started (for accurate multi-requeue queue_wait_ms telemetry). */
+  queuedSinceAt?: number;
+  /** Accumulated pure queued wait duration (ms) across claims in the current attempt. */
+  queueWaitAccumMs?: number;
+  /** Rotated submission idempotency key used after a confirmed retryable terminal remote task so AMR creates a fresh task while X-OpenMotion-Job-Id stays job.id. */
+  submitIdempotencyKey?: string;
   /** Original account image transfer; signed URLs and credentials are never persisted. */
   download?: { assetId: string; receivedBytes: number; totalBytes: number };
   createdAt: number; updatedAt: number; startedAt?: number; workerPid?: number;
-  phase: string; error?: string; remoteId?: string; assets: GeneratedAsset[];
+  phase: string; error?: string; errorCode?: string; remoteId?: string; assets: GeneratedAsset[];
   /** Internal telemetry metadata; never contains credentials, prompts or user content. */
   attemptKind?: 'initial' | 'resume' | 'retry_save';
   telemetryRequestId?: string;
@@ -81,6 +104,21 @@ export type GenerationJob = { id: string; projectId?: string; library?: LibraryG
   lastFailurePhase?: MediaGenerationFailurePhase;
   trackingHost?: { host_agent: string; host_agent_source: string; mcp_client_name?: string; mcp_client_version?: string } };
 
+/**
+ * True when a model is runnable on its provider's live status.
+ * Signed-in Free/Go accounts (`mediaEntitlement === 'not-included'`) still run specific
+ * live models explicitly listed in `provider.entitledModelIds` by the server catalog
+ * (e.g. Go-entitled MAGI-2), while keeping all other account models and placeholders locked.
+ */
+export function isModelRunnableOnProvider(
+  model: Pick<Model, 'id' | 'provider'>,
+  providers: readonly Pick<ProviderState, 'id' | 'available' | 'mediaEntitlement' | 'entitledModelIds'>[],
+): boolean {
+  const provider = providers.find(item => item.id === model.provider);
+  if (!provider?.available) return false;
+  if (model.provider !== 'account' || provider.mediaEntitlement !== 'not-included') return true;
+  return Boolean(provider.entitledModelIds?.includes(model.id));
+}
 /** Effective adapter input contract, shared by service validation and existing Studio controls. */
 export function modelReferenceLimit(model: Model): number {
   if (model.modality === 'image' && model.supportsImageReference) {
@@ -95,12 +133,9 @@ export function modelReferenceLimit(model: Model): number {
   }
   return model.modality === 'video' ? Math.min(model.maxInputImages ?? 0, 1) : 0;
 }
-/** True when a direct account job's modality/model supports resuming an existing remote task. */
+/** True when an account media job supports resuming an existing remote task. */
 export function accountResumableMedia(job: GenerationJob): boolean {
-  return job.model.provider === 'account' && (
-    job.modality === 'image'
-    || (job.modality === 'audio' && job.model.mode === 'text-to-audio' && isSfxModel(job.model))
-  );
+  return job.model.provider === 'account' && ['image', 'video', 'audio'].includes(job.modality);
 }
 /** Local eligibility; the service additionally rechecks project, origin and credentials. */
 export function resumableJob(job: GenerationJob): boolean {
@@ -111,5 +146,5 @@ export function resumableJob(job: GenerationJob): boolean {
 }
 /** Earlier adapters recorded a Cloud-confirmed failure/cancellation only in the error message. */
 export function legacyRemoteTerminal(job: GenerationJob): boolean {
-  return /^OpenDesign Cloud task (failed|cancelled)\b|^Account media task failed\./.test(job.error ?? '');
+  return /^OpenDesign Cloud task (failed|cancelled)\b|^Account media task failed[.:]/.test(job.error ?? '');
 }

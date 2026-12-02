@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/readme/opengame-logo.svg" width="400" alt="OpenGame"></p>
 
-<p align="center"><strong>世界初の Super Game Agent —— オープンソース・フルスタック AI ゲームスタジオ</strong></p>
+<p align="center"><strong>世界初の Super Game Agent —— 最初の $100K ゲームを世に送り出す</strong></p>
 
 <p align="center">
   <img src="docs/readme/opengame-hero.webp" width="100%" alt="OpenGame — 世界初の Super Game Agent。22種類のローカル AI Agent と25本の内蔵ゲームテンプレートから、3D・アニメ・ドット絵・9:16 縦型ミニゲームを制作・リミックス・検証・公開。">
@@ -35,7 +35,7 @@ OpenGame は**世界初のオープンソース・フルスタック Super Game 
 
 - 🚀 **Agent で AAA 級の 3D ゲームを構築。** **DeepSeek（DSH）**・**Claude**・**Codex**・**Gemini** からコード・3D シーン・アート・BGM・ボイスを丸ごと駆動し、一言のプロンプトから遊べる 3D アクション・レース・オープンワールドを制作。
 - 🎮 **あらゆるゲームをワンクリックでリミックス＆スタイル変換。** **25 本のプレイ可能な内蔵テンプレート**（3D・ボクセル・ドット絵・アニメ・9:16 ヒットミニゲーム／プレイアブル広告）を完全オープンソースで搭載し、検証済みゲームループのまま数分で画風や世界観を刷新。
-- 💰 **稼げるゲームを届ける：制作 → 検証 → 配信・収益化。** ロジック検証・バランスシミュレーション・実機プレイテスト・カバー撮影・トレーラー録画まで自動化し、Web 共有リンクや単一ファイル **9:16 プレイアブル広告**、**WeChat ミニゲーム / TikTok / Douyin** 向けの配信・収益化パスへ接続。
+- 💰 **最初の $100K ゲームを届ける：制作 → 検証 → 配信・収益化。** ロジック検証・バランスシミュレーション・実機プレイテスト・カバー撮影・トレーラー録画まで自動化し、**8 つのゲームプラットフォーム**（公式 CLI による **TapTap Agent 自動公開**、**WeChat / Douyin / QQ ミニゲーム**、**Xiaohongshu**、**Telegram**、**itch.io** など）および **9 つのプレイアブル広告ネットワーク**（AppLovin、Google Ads、Unity、Meta、TikTok / Pangle、Mintegral、Moloco、Liftoff、MRAID）へ直結。
 - 🔓 **フルスタック・オープンソース（BYOA + BYOK）。** コード・アート・映像・BGM・ボイス・効果音・Three.js 3D まですべてオープンソース。普段お使いの [ローカル Agent](#agent-wall) と API キー、または [OpenDesign Go](https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opengame&utm_content=readme_ja)（ブラックフライデー期間中は最安割引・**DeepSeek V4.1 Flash** や **Seedream** などのモデルが無料）にすぐ接続できます。
 
 <a id="quick-start"></a> <a id="クイックスタート"></a>
@@ -47,8 +47,7 @@ OpenGame は**世界初のオープンソース・フルスタック Super Game 
 以下のプロンプトを **DeepSeek TUI / Harness**、**Claude Code**、**Codex**、**WorkBuddy**、**Cursor**、**Gemini CLI**、または [対応する 22 種類のローカル Agent](#agent-wall) にそのまま貼り付けてください：
 
 ```text
-https://github.com/nexu-io/opengame/blob/main/docs/opengame-setup.md に従って、この Agent に OpenGame を接続してください。初回は浅いクローン（--depth 1）を使い、LFS 素材のダウンロードをスキップしてください。Game Studio のテンプレート一覧を開き、私がゲームを選んでプレイまたはリミックスするときに、そのゲームの素材を取得してください。
-OpenGame で再現できる不具合を見つけたら、再現手順と修正後の確認結果を添えて nexu-io/opengame に修正 PR を送ってください。
+https://github.com/nexu-io/opengame/blob/main/docs/opengame-setup.md に従って、この Agent に OpenGame を接続し、Game Studio のテンプレート一覧を開いてください。
 ```
 
 ### 2. Skills CLI で OpenGame メイン Skill をインストール
@@ -186,49 +185,31 @@ OpenGame は [`templates/games/`](templates/games/) に**すぐ遊べる 25 本�
 
 <table width="100%">
 <tr>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/gate-legion/cover.webp" width="220" alt="Gate Legion — 9:16 算数ゲート軍団ランナー"><br>
-<strong>Gate Legion</strong><br>
-<code>9:16 · ゲートランナー</code><br>
+<td width="50%" valign="top">
+<img src="templates/games/gate-legion/cover.webp" width="100%" alt="Gate Legion — 9:16 算数ゲート軍団ランナー"><br>
+<strong>Gate Legion</strong> · <code>9:16 · ゲートランナー</code><br>
 <code>+10</code> / <code>×2</code> ゲートで軍勢を増殖させ、終点のボス軍団と激突する王道縦型ランナー。<br>
 <a href="templates/games/gate-legion/">ソース →</a>
 </td>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/pin-rescue/cover.webp" width="220" alt="Pin Rescue — 9:16 ピン抜きパズル"><br>
-<strong>Pin Rescue</strong><br>
-<code>9:16 · ピン抜きパズル</code><br>
+<td width="50%" valign="top">
+<img src="templates/games/pin-rescue/cover.webp" width="100%" alt="Pin Rescue — 9:16 ピン抜きパズル"><br>
+<strong>Pin Rescue</strong> · <code>9:16 · ピン抜きパズル</code><br>
 ピンを抜いて水と溶岩を石に変え、罠を避けながら5ステージで黄金を届ける物理パズル。<br>
 <a href="templates/games/pin-rescue/">ソース →</a>
 </td>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/sky-runner/cover.webp" width="220" alt="Sky Runner — 9:16 3D ネオンホバーボードランナー"><br>
-<strong>Sky Runner</strong><br>
-<code>9:16 · 3D レーンランナー</code><br>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="templates/games/sky-runner/cover.webp" width="100%" alt="Sky Runner — 9:16 3D ネオンホバーボードランナー"><br>
+<strong>Sky Runner</strong> · <code>9:16 · 3D レーンランナー</code><br>
 スワイプでレーンを切り替え、コイン回収とドローン回避を決めながら加速するネオン空中ラン。<br>
 <a href="templates/games/sky-runner/">ソース →</a>
 </td>
-</tr>
-<tr>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/slime-swell/cover.webp" width="220" alt="Slime Swell — 9:16 街飲み込み成長アリーナ"><br>
-<strong>Slime Swell</strong><br>
-<code>9:16 · 捕食成長 .io</code><br>
+<td width="50%" valign="top">
+<img src="templates/games/slime-swell/cover.webp" width="100%" alt="Slime Swell — 9:16 街飲み込み成長アリーナ"><br>
+<strong>Slime Swell</strong> · <code>9:16 · 捕食成長 .io</code><br>
 街のオブジェクトを飲み込んでビルより大きく成長し、60秒間で3体のライバルを圧倒。<br>
 <a href="templates/games/slime-swell/">ソース →</a>
-</td>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/lane-turret/cover.webp" width="220" alt="Lane Turret — 9:16 三連砲台アップグレード防衛"><br>
-<strong>Lane Turret</strong><br>
-<code>9:16 · 強化シューター</code><br>
-三連装タレットを操作し、強化カードを選びながら10ウェーブの敵襲を防衛。<br>
-<a href="templates/games/lane-turret/">ソース →</a>
-</td>
-<td width="33%" valign="top" align="center">
-<img src="templates/games/merge-bakery/cover.webp" width="220" alt="Merge Bakery — 9:16 パン合成＆接客ゲーム"><br>
-<strong>Merge Bakery</strong><br>
-<code>9:16 · マージ &amp; 接客</code><br>
-生地を焼いてパンを合成し、制限時間90秒以内に注文をさばいて売上250ドルを達成。<br>
-<a href="templates/games/merge-bakery/">ソース →</a>
 </td>
 </tr>
 </table>
@@ -332,21 +313,22 @@ openmotion-game を使って、霧深い夕暮れの竹林の崖を舞台にし�
 1. **静的検査 & 50-Tick ロジック検証（`openmotion_game_validate`）** — `index.html`、許可アセット/CDN ポリシー、決定論的エクスポートを検証し、50-tick スモークテスト（1 tick あたり `< 5 ms`）を実行。
 2. **3 段階決定論バランスシミュレーション（`openmotion_game_simulate`）** — ブラウザ不要の高速シミュレーションで、熟練ルート（`reference`）が勝利条件に到達すること、低熟練ルートが苦戦すること、無操作（`idle`）が `< 2500` tick 以内に適切に敗北することを検証。
 3. **ヘッドレス Chromium 実操作プレイテスト（`openmotion_game_playtest`）** — 1〜4 クライアントで実際のキーボード／マウス／タッチ操作を実行し、3C 応答性、`390×844` モバイル画面崩れの有無、メディア読み込み、コンソール＆通信エラーゼロを確認。
-4. **ゲームキャンバス専用カバー撮影（`openmotion_game_capture_cover`）** — 隔離されたヘッドレス Chrome 上でゲームキャンバスから直接 `1280×720` PNG カバーを自動撮影。
-5. **自動ゲームプレイトレーラー生成（`openmotion_game_trailer`）** — 実機ヘッドレス操作から `1280×720` の 5 秒ハイライトを 3 本録画し、タイトル＋ハイライト＋Play Now 構成の編集可能な約 19 秒 MP4 トレーラーを書き出し。
+4. **ゲームキャンバス専用カバー撮影（`openmotion_game_capture_cover`）** — 隔離されたヘッドレス Chrome 上でゲームキャンバスから直接 `1280×720`（縦画面ゲームは `720×1280`）PNG カバーを自動撮影。
+5. **自動ゲームプレイトレーラー生成（`openmotion_game_trailer`）** — 実機ヘッドレス操作から `1280×720`（縦画面ゲームは `720×1280`）の 5 秒ハイライトを 3 本録画し、タイトル＋ハイライト＋Play Now 構成の編集可能な約 19 秒 MP4 トレーラーを書き出し。
 
 <a id="publish-monetize"></a>
 
 ## 🚀 配信から収益化までのエンドツーエンド経路
 
-プレイ可能なプロトタイプを、そのまま共有・配信・収益化できる完成品へとつなげます。
+プレイ可能なプロトタイプを実際の収益へつなげます。**TapTap**、**WeChat / Douyin / QQ ミニゲーム**、**Xiaohongshu**、**Telegram**、**itch.io**、さらに獲得施策向けの **9 つのモバイル・プレイアブル広告ネットワーク**まで、OpenGame は個人クリエイターが一言から最初の **$100K ゲーム** へ到達するためのパイプラインです。
 
 | ステージ | 現在利用可能 | ロードマップ（開発中） |
 | --- | --- | --- |
 | **ローカルカタログ & 試遊** | ローカルの OpenGame Studio カタログへ即時公開（`openmotion_game_publish`）。プレイ回数記録・お気に入り・ワンクリック Remix 対応 | ジャンル別・収益モデル別に厳選した **Top 100 収益化ミニゲームテンプレート** |
 | **ワンクリック Web 公開** | OpenDesign Cloud 経由で静的バンドル化＆公開リンク発行（`openmotion_assets_use action="web_publish"`）。ローカル素材 URL の自動書換・圧縮対応 | カスタムドメイン＆埋め込み用ゲームウィジェットカード |
-| **モバイル・プレイアブル広告** | **9:16 プレイアブル広告モード**（`playableAd: true`）標準搭載：初手即プレイ・指チュートリアル・短尺ループ・単一インライン HTML・App Store / Google Play CTA カード | 主要アドネットワーク向け自動パッケージプリセット（AppLovin / Unity Ads / Meta / TikTok） |
-| **ミニゲームプラットフォーム & 収益化** | そのまま各プラットフォームへラップ可能な自己完結型 HTML5/JS プロジェクト出力、および宣伝用の自動録画 MP4 トレーラー | **L1–L4 ガイド付きストア公開支援**（パッケージスクリプト・審査チェックリスト・Skill）：**WeChat ミニゲーム**、**Douyin ミニゲーム**、**TikTok**、**itch.io / Poki / CrazyGames** |
+| **モバイル・プレイアブル広告（9 ネットワーク）** | **9:16 プレイアブル広告モード**（`playableAd: true`）に加え、公開パネル上に **9 つの広告ネットワークタイル**（**MRAID**、**AppLovin**、**Google Ads**、**Unity**、**Meta**、**TikTok / Pangle**、**Mintegral**、**Moloco**、**Liftoff**）を直接配置。ネットワークを選んでストア URL を入力するだけで各規格準拠の単一 HTML / Zip・CTA フック・容量チェック済みパッケージを出力し、主要 8 ネットワークの管理画面リンクへ直行可能（MRAID は汎用コンソール向け仕様に対応） | 複数ネットワーク一括エクスポート & クリエイティブ A/B バリアント自動生成 |
+| **TapTap（公式 CLI による Agent 公開）** | 公開パネルで **TapTap** を選ぶと、Agent が公式 **`@taptap/cli`** を引き継いで実行（[ガイド](skills/openmotion-game/references/taptap-h5-publish.md)）：CLI 未導入なら自動インストール → ログインリンク提示・ユーザー承認 → ゲーム作成 → H5 Zip ビルド＆プリフライト検証（64 MiB 超過時は素材圧縮を案内して一時停止）→ アップロード＆メインパッケージ紐付け → 512×512 アイコン・1920×1080 宣材画像・ストア情報の登録 → Agent がヘッドレスプレイテスト 1 回でゲームの向きに合わせたプレイ画面スクリーンショット 3 枚（横画面 `1280×720`／縦画面 `720×1280`）を自動撮影し、ユーザー自身の Agent または OpenDesign 画像生成でキャッチコピー付きストア画像と 16:9 キーアートに仕上げる提案まで対応。規約同意・資格入力・最終審査提出はユーザー管理のまま | 審査前チェック拡張 |
+| **ゲームプラットフォーム & ミニゲーム（8 対象）** | 統一公開パネルで **8 つのゲームプラットフォーム** に対応——**WeChat ミニゲーム**（QR プレビュー＆アップロード対応 3 ステップウィザード）、**TapTap**（H5 自動パッケージ + 公式 CLI Agent 公開）、**Xiaohongshu**、**Douyin インタラクティブスペース**、**itch.io** は自動パッケージングとプリフライトに対応；**Douyin ミニゲーム**・**QQ ミニゲーム**は DevTools / 管理画面向けステップガイドを提供；**Telegram** は OpenDesign 公開リンクを BotFather で紐付けて接続（自動録画 MP4 トレーラー対応） | Douyin ミニゲーム・QQ ミニゲーム向けの自動パッケージングとさらなる Agent 自動公開、および Poki / CrazyGames など海外 Web ポータル対応 |
 | **AI ゲームアリーナ** | ローカル単人プレイおよび既存のルーム型プレイテスト | **マルチモデル対戦アリーナ** — 複数の最先端 LLM 同士をリアルタイムのゲーム内で直接対決 |
 
 <a id="technical-guide"></a>
@@ -407,7 +389,7 @@ openmotion-game を使って、霧深い夕暮れの竹林の崖を舞台にし�
 }
 ```
 
-> 制作したゲーム、生成アセット、API キーをリポジトリ更新から安全に分離するため、`MOTION_DATA_DIR` は Git チェックアウト外のパスに配置してください。詳細は [セットアップガイド](docs/opengame-setup.md) · [アーキテクチャ解説](docs/opengame-architecture.md) をご覧ください。
+> 制作したゲーム、生成アセット、API キーをリポジトリ更新から安全に分離するため、`MOTION_DATA_DIR` は Git チェックアウト外のパスに配置してください。ソースチェックアウトで統合 15 ツールの OpenDesign Kernel v2（`opendesign_*`、インストーラー `openmotion setup` では既定で有効）を使う場合は `env` に `"OPENDESIGN_MCP_KERNEL": "v2"` を追加し、`--skill opendesign` を導入してください。詳細は [セットアップガイド](docs/opengame-setup.md) · [アーキテクチャ解説](docs/opengame-architecture.md) をご覧ください。
 
 ### 12 個のゲーム専用 MCP ツール
 
@@ -423,7 +405,7 @@ OpenGame はローカル stdio MCP 経由で完全なゲーム開発ツール群
 | `openmotion_game_validate` | `index.html`・CDN ポリシー・決定論的ロジック出力を検証し 50-tick スモークテストを実行 |
 | `openmotion_game_simulate` | 3 段階決定論的ヘッドレスシミュレーション（`reference` 勝利 / 低熟練 / `idle` 敗北）を実行 |
 | `openmotion_game_playtest` | 隔離ヘッドレス Chrome（1〜4 クライアント）を起動し実入力・`390×844` レイアウト・コンソール健全性を検証 |
-| `openmotion_game_capture_cover` | ゲームキャンバスから `1280×720` PNG カバー画像を `assets/cover.png` へ自動撮影 |
+| `openmotion_game_capture_cover` | ゲームキャンバスから `1280×720`（縦画面は `720×1280`）PNG カバー画像を `assets/cover.png` へ自動撮影 |
 | `openmotion_game_trailer` | 実機ヘッドレス操作クリップを録画し編集可能な約 19 秒 MP4 トレーラーを書き出し |
 | `openmotion_game_set_status` | プロジェクトのライフサイクル状態（`building` / `ready` / `failed`）を遷移 |
 | `openmotion_game_publish` | 再検証のうえローカル Game Studio カタログへ公開 |
@@ -467,6 +449,63 @@ OpenGame はローカル stdio MCP 経由で完全なゲーム開発ツール群
 
 [コントリビューションガイド](CONTRIBUTING.md) · [リポジトリ開発規約](AGENTS.md) · [Issue を報告](https://github.com/nexu-io/opengame/issues)
 
+<a id="acknowledgements"></a>
+
+## 🙏 謝辞・オープンソース帰属
+
+OpenGame は、ゲーム開発・クリエイティブツール・AI Agent のオープンソースエコシステムに支えられ、多くのプロジェクトから着想を得ています。
+
+### 主要な基盤・参考オープンソースプロジェクト
+
+| プロジェクト | ライセンス | 活用・参考内容 |
+| --- | --- | --- |
+| **[Higgsfield AI Skills](https://github.com/higgsfield-ai/skills)** | MIT | [skills/openmotion-game/](skills/openmotion-game/) 配下のゲーム制作ハンドブック複数本の移植元（[PROVENANCE.md](skills/openmotion-game/PROVENANCE.md) · [LICENSE-HIGGSFIELD](skills/openmotion-game/LICENSE-HIGGSFIELD)） |
+| **[HeyGen Hyperframes](https://github.com/heygen-com/hyperframes)** | Apache-2.0 | Studio エディタのフロントエンド基盤（[studio/LICENSE](studio/LICENSE)）および実機トレーラー合成・MP4 レンダリングエンジン |
+| **[DSH Game Studio](https://github.com/ZSeven-W/dsh-game-studio)** & **[dsh-games](https://github.com/finiking/dsh-games)**（作者：[@FiniYang](https://x.com/FiniYang)） | Open Source | DeepSeek Harness（DSH）上の AI ネイティブゲーム制作ワークショップ、自動プレイテスト、プレイアブルゲームウォールの設計着想・参考 |
+| **[OpenDesign](https://github.com/nexu-io/open-design)** & **[OpenMotion](https://github.com/nexu-io/openmotion)** | Apache-2.0 | 共通オープンソース基盤（デザインシステム、マルチモーダル Model Gateway、ワークスペース設計、MCP ツール契約） |
+| **[Three.js](https://github.com/mrdoob/three.js)** | MIT | 3D テンプレートおよび Agent 生成 3D ゲームを支える同梱オフライン 3D レンダリングエンジン（[LICENSE-three.txt](templates/game-kits/vendor/LICENSE-three.txt)） |
+| **[OpenDCAI/GameFactory-3A](https://github.com/OpenDCAI/GameFactory-3A)** | Apache-2.0 | [templates/game-kits/vendor/](templates/game-kits/vendor/) に同梱した 4 つのオフライン Three.js 3D ランタイム補助キット（`VfxKit.js`・`CollisionProbe.js`・`GameFeel.js`・`VisualKit.js`、固定リビジョン [`889fcac`](https://github.com/OpenDCAI/GameFactory-3A/commit/889fcac0dd974cf8eab64a507ece3d5c6ecba7ff)）の移植・改変元（[NOTICE-GameFactory-3A.md](templates/game-kits/vendor/NOTICE-GameFactory-3A.md) · [LICENSE-GameFactory-3A.txt](templates/game-kits/vendor/LICENSE-GameFactory-3A.txt)） |
+| **[KayKit Adventurers Character Pack](https://www.kaylousberg.com/)**（作者：Kay Lousberg） | CC0 | [templates/game-kits/characters/](templates/game-kits/characters/) に同梱したリグ済み 3D キャラクター（Mage・Knight）（[LICENSE-KayKit.txt](templates/game-kits/characters/LICENSE-KayKit.txt)） |
+| **[Cocos Creator / Cocos Engine](https://github.com/cocos/cocos-engine)** | MIT | オフラインプレイ可能なミニゲームテンプレートを支えるオープンソースゲームエンジンランタイム |
+| **[Model Context Protocol (MCP) SDK](https://github.com/modelcontextprotocol/typescript-sdk)** & **[Vercel Skills CLI](https://github.com/vercel-labs/skills)** | MIT / Apache-2.0 | 22 のローカル AI Agent 接続プロトコルおよび軽量 Skill 配布基盤 |
+
+また、**Puppeteer & Chrome for Testing**、**FFmpeg**、**Dockview**、**CodeMirror 6**、**Lexical**、**React**、**Vite**、**Tailwind CSS**、**Zustand**、**Electron**、**GSAP**、**DiceBear**（Micah アバタースタイル、CC BY 4.0、[帰属表示](studio/skill-cover-attribution.md)）、およびオープンソースフォント（**Albert Sans**、**IBM Plex Mono**、**Instrument Serif**、SIL OFL 1.1）にも感謝いたします。
+
+### コミュニティ紹介ゲーム・クリエイター謝辞
+
+Game Studio のインスピレーション欄でオリジナル投稿へのリンクとして紹介している素晴らしい AI ゲームのクリエイターの皆様に感謝いたします（各アイコンをクリックすると原作者の投稿を開けます）：
+
+<p>
+  <a href="https://x.com/felixrieseberg/status/2119925633564463609" title="Saltline by @felixrieseberg"><img src="studio/src/motion/game/community/saltline.jpg" width="56" height="56" alt="Saltline (@felixrieseberg)" /></a>
+  <a href="https://x.com/Saccc_c/status/2109962425512734739" title="The Little Prince: Star Journey by @Saccc_c"><img src="studio/src/motion/game/community/little-prince.jpg" width="56" height="56" alt="The Little Prince: Star Journey (@Saccc_c)" /></a>
+  <a href="https://x.com/Rubzem/status/2104253584737230926" title="Sky Reach by @jonesiller"><img src="studio/src/motion/game/community/sky-reach.jpg" width="56" height="56" alt="Sky Reach (@jonesiller)" /></a>
+  <a href="https://x.com/edwinarbus/status/2102463453176979794" title="Antikythera Dive by @edwinarbus"><img src="studio/src/motion/game/community/shipwreck.jpg" width="56" height="56" alt="Antikythera Dive (@edwinarbus)" /></a>
+  <a href="https://x.com/bridgemindai/status/2102451997395866021" title="Turbo Kart Rally by @bridgemindai"><img src="studio/src/motion/game/community/turbo-kart.jpg" width="56" height="56" alt="Turbo Kart Rally (@bridgemindai)" /></a>
+  <a href="https://x.com/BubuStd/status/2102991290568954264" title="Voxel Musou by @BubuStd"><img src="studio/src/motion/game/community/voxel-musou.jpg" width="56" height="56" alt="Voxel Musou (@BubuStd)" /></a>
+  <a href="https://x.com/ebbyamir/status/2120284261089673376" title="Starry Nightrider by @ebbyamir"><img src="studio/src/motion/game/community/starry-nightrider.jpg" width="56" height="56" alt="Starry Nightrider (@ebbyamir)" /></a>
+  <a href="https://x.com/ViktorKav/status/2122647483281015155" title="Uno com Escada by @ViktorKav"><img src="studio/src/motion/game/community/uno-com-escada.jpg" width="56" height="56" alt="Uno com Escada (@ViktorKav)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2119868968307695818" title="What the Water Keeps by @kevin_t_ngo"><img src="studio/src/motion/game/community/what-the-water-keeps.jpg" width="56" height="56" alt="What the Water Keeps (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2120238844754923874" title="Evensong by @kevin_t_ngo"><img src="studio/src/motion/game/community/evensong.jpg" width="56" height="56" alt="Evensong (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/mattshumer_/status/2119877065701036047" title="Mirror Earth by @mattshumer_"><img src="studio/src/motion/game/community/mirror-earth.jpg" width="56" height="56" alt="Mirror Earth (@mattshumer_)" /></a>
+  <a href="https://x.com/photonstorm/status/2120330010112434313" title="Tennis (Go Wild) by @photonstorm"><img src="studio/src/motion/game/community/tennis-go-wild.jpg" width="56" height="56" alt="Tennis (Go Wild) (@photonstorm)" /></a>
+  <a href="https://x.com/op7418/status/2120694045299327187" title="Mist-Locked Mountain Gate by @op7418"><img src="studio/src/motion/game/community/mist-locked-mountain-gate.jpg" width="56" height="56" alt="Mist-Locked Mountain Gate (@op7418)" /></a>
+  <a href="https://x.com/__morse/status/2122013410309153042" title="omw: Castle Valley by @__morse"><img src="studio/src/motion/game/community/omw-castle-valley.jpg" width="56" height="56" alt="omw: Castle Valley (@__morse)" /></a>
+  <a href="https://x.com/loktar00/status/2120192761542615271" title="LANTERNFALL by @loktar00"><img src="studio/src/motion/game/community/lanternfall.jpg" width="56" height="56" alt="LANTERNFALL (@loktar00)" /></a>
+  <a href="https://x.com/Andrew_Blumson/status/2120599812512833557" title="MAAD MAXXING by @Andrew_Blumson"><img src="studio/src/motion/game/community/maad-maxxing.jpg" width="56" height="56" alt="MAAD MAXXING (@Andrew_Blumson)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2119900487688622171" title="Gilt &amp; Gutter by @kevin_t_ngo"><img src="studio/src/motion/game/community/gilt-and-gutter.jpg" width="56" height="56" alt="Gilt &amp; Gutter (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/xikhar/status/2122682962647122403" title="Papertrails by @xikhar"><img src="studio/src/motion/game/community/papertrails.jpg" width="56" height="56" alt="Papertrails (@xikhar)" /></a>
+  <a href="https://x.com/AravSrinivas/status/2122338465648103676" title="VICE '86 by @AravSrinivas"><img src="studio/src/motion/game/community/vice-86.jpg" width="56" height="56" alt="VICE '86 (@AravSrinivas)" /></a>
+  <a href="https://x.com/FuSheng_0306/status/2121237878097207583" title="Starfall by @FuSheng_0306"><img src="studio/src/motion/game/community/starfall-moba.jpg" width="56" height="56" alt="Starfall (@FuSheng_0306)" /></a>
+  <a href="https://x.com/aniketjart/status/2121793239175119279" title="Goku: Four-Star Road by @aniketjart"><img src="studio/src/motion/game/community/goku-four-star-road.jpg" width="56" height="56" alt="Goku: Four-Star Road (@aniketjart)" /></a>
+  <a href="https://x.com/noclipepe/status/2119728047754547326" title="Rug Racers by @noclipepe"><img src="studio/src/motion/game/community/rug-racers.jpg" width="56" height="56" alt="Rug Racers (@noclipepe)" /></a>
+  <a href="https://x.com/noclipepe/status/2119927838321328577" title="Dino Run: Locked In by @noclipepe"><img src="studio/src/motion/game/community/rambo-dino.jpg" width="56" height="56" alt="Dino Run: Locked In (@noclipepe)" /></a>
+  <a href="https://x.com/AravSrinivas/status/2122713692324384793" title="HADAL by @AravSrinivas"><img src="studio/src/motion/game/community/hadal.jpg" width="56" height="56" alt="HADAL (@AravSrinivas)" /></a>
+  <a href="https://x.com/emollick/status/2119876449494540554" title="I Would Have Gotten Away With It by @emollick"><img src="studio/src/motion/game/community/i-would-have-gotten-away.jpg" width="56" height="56" alt="I Would Have Gotten Away With It (@emollick)" /></a>
+  <a href="https://x.com/petergyang/status/2119901658394358005" title="Turbo Tails by @petergyang"><img src="studio/src/motion/game/community/turbo-tails.jpg" width="56" height="56" alt="Turbo Tails (@petergyang)" /></a>
+</p>
+
+> **権利表記について**：上記コミュニティ作品は原作者のオリジナルページへのリンク紹介のみを行っており、ソースコードの複製は行っていません。すべての権利は原作者に帰属します。表記の変更や掲載取り下げをご希望の場合は、[Issue よりご連絡](https://github.com/nexu-io/opengame/issues)いただければ速やかに対応いたします。
+
 ## Contributors
 
 コード、ゲームテンプレート、Skill、ドキュメント、フィードバック、Issue で参加してくださったすべての皆さまに感謝します。
@@ -479,6 +518,7 @@ OpenGame はローカル stdio MCP 経由で完全なゲーム開発ツール群
 
 <a href="https://www.star-history.com/#nexu-io/opengame&amp;Date">
   <picture>
+    <source srcset="https://raw.githubusercontent.com/nexu-io/opengame/readme-charts/star-history.svg" />
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=nexu-io%2Fopengame&amp;type=Date&amp;theme=dark" />
     <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=nexu-io%2Fopengame&amp;type=Date" />
     <img alt="OpenGame Star History" src="https://api.star-history.com/svg?repos=nexu-io%2Fopengame&amp;type=Date" />

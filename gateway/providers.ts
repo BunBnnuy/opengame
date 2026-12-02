@@ -9,6 +9,9 @@ const atlasOrigin = registeredProvider('atlascloud')!.baseUrl;
 const falOrigin = registeredProvider('fal')!.baseUrl;
 const waveSpeedOrigin = registeredProvider('wavespeed')!.baseUrl;
 
+/** Queue/submission POSTs on built-in BYOK providers (Atlas, WaveSpeed, fal) can exceed 30s under load. */
+export const BUILTIN_SUBMIT_TIMEOUT_MS = 120_000;
+
 export type ProviderContext = { key: string; fetcher: Fetcher; signal: AbortSignal;
   baseUrl?: string;
   /** Snapshotted input images, in the caller's order. */
@@ -75,7 +78,7 @@ const atlas: ProviderAdapter = {
     const endpoint = { image: 'generateImage', video: 'generateVideo', audio: 'generateAudio' }[job.modality];
     const data = predictionData(await apiJson(ctx.fetcher, `${atlasOrigin}/api/v1/model/${endpoint}`, {
       method: 'POST', headers: auth, body: JSON.stringify(payload), signal: ctx.signal,
-    }), 'Atlas', atlasTaskCodes);
+    }, { timeoutMs: BUILTIN_SUBMIT_TIMEOUT_MS }), 'Atlas', atlasTaskCodes);
     if (!data.id || !/^[a-zA-Z0-9_-]+$/.test(String(data.id))) throw new Error('Atlas did not return a prediction ID');
     await ctx.progress('submitted', String(data.id));
     for (;;) {
@@ -105,7 +108,7 @@ const wavespeed: ProviderAdapter = {
     const payload = { ...job.model.defaults, ...job.parameters, [job.model.mode === 'text-to-speech' ? 'text' : 'prompt']: job.prompt };
     let data = predictionData(await apiJson(ctx.fetcher, `${waveSpeedOrigin}/api/v3/${job.model.modelId}`, {
       method: 'POST', headers, body: JSON.stringify(payload), signal: ctx.signal,
-    }), 'WaveSpeed', waveSpeedTaskCodes);
+    }, { timeoutMs: BUILTIN_SUBMIT_TIMEOUT_MS }), 'WaveSpeed', waveSpeedTaskCodes);
     if (typeof data.id !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(data.id)) throw new Error('WaveSpeed did not return a prediction ID');
     const taskId = data.id;
     await ctx.progress('submitted', taskId);
@@ -139,7 +142,12 @@ const fal: ProviderAdapter = {
       || job.model.mode === 'text-to-speech' && job.model.modelId !== 'fal-ai/kokoro/american-english';
     const promptField = textInput ? 'text' : 'prompt';
     const payload = { ...job.model.defaults, ...job.parameters, [promptField]: job.prompt };
-    const submitted = await apiJson(ctx.fetcher, `${falOrigin}/${job.model.modelId}`, { method: 'POST', headers, body: JSON.stringify(payload), signal: ctx.signal });
+    const submitted = await apiJson(
+      ctx.fetcher,
+      `${falOrigin}/${job.model.modelId}`,
+      { method: 'POST', headers, body: JSON.stringify(payload), signal: ctx.signal },
+      { timeoutMs: BUILTIN_SUBMIT_TIMEOUT_MS },
+    );
     const statusUrl = falUrl(submitted.status_url), resultUrl = falUrl(submitted.response_url);
     const cancelUrl = submitted.cancel_url ? falUrl(submitted.cancel_url) : undefined;
     if (typeof submitted.request_id !== 'string') throw new Error('fal did not return a request ID');

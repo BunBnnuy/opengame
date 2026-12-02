@@ -4,14 +4,15 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectGlb } from '../scripts/game-glb-inspect.mjs';
-import { verificationBinaries } from '../scripts/verify-export.ts';
+import { OPEN_DESIGN_MAX_SOURCE_REFERENCE_BYTES, OPEN_DESIGN_UPLOAD_SOFT_BUDGET_BYTES } from '../shared/asset-limits.ts';
 import type { WorkspaceStore } from '../workspace.ts';
 import { atomicAssetJson, assetHash } from './asset-library.ts';
 import type { CapabilityScriptContext, CapabilityScriptOutput, CapabilityScriptStage, CapabilityScriptTelemetryMeta } from './capability-scripts.ts';
 import { optimizeGlbTexturesForPublish } from './glb-optimize.ts';
-import { ProviderError, publicProviderFetch, retryRead, withErrorMeta, type Fetcher } from './network.ts';
-import type { MediaGenerationMode, MediaGenerationPipelineStep } from '../tracking/tool-fields.ts';
+import { boundedUpstreamCode, ProviderError, publicProviderFetch, retryRead, withErrorMeta, type Fetcher } from './network.ts';
+import { isExplicitSafetyRejectionText, resolveRemoteTaskUpstreamCode, type MediaGenerationMode, type MediaGenerationPipelineStep } from '../tracking/tool-fields.ts';
 import { cloud3dModels, cloudSpatialCatalog, cloudWorldModels, mediaSubmitHeaders, productionApi, type Cloud3dModelEntry } from './opendesign.ts';
+import { detectReferenceImageMime, uploadOpenDesignReference } from './reference-upload.ts';
 import { gatewayFor } from './service.ts';
 
 const DEFAULT_TRIPO_MODEL = 'tripo-3.0';
@@ -21,20 +22,13 @@ const POLL_INTERVAL_MS = 2500;
 const REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_TASK_TIMEOUT_MS = 300_000;
 const DISCOVERY_CACHE_TTL_MS = 60_000;
-const MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB local safety cap before reading into memory
+const MAX_REFERENCE_IMAGE_BYTES = OPEN_DESIGN_MAX_SOURCE_REFERENCE_BYTES;
 const MAX_SPATIAL_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB hard streaming cap
 
 const QUALITY_PRESETS: Record<string, { faceLimit: number }> = {
   'prop-low': { faceLimit: 5000 },
   'hero-balanced': { faceLimit: 10000 },
   'hero-high': { faceLimit: 18000 },
-};
-
-const MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
 };
 
 type SpatialProvider = 'account' | 'opendesign' | 'env';
@@ -143,6 +137,81 @@ function parseProviderModel(rawModel?: string): { provider?: string; modelId?: s
   return { modelId: trimmed };
 }
 
+type SpatialCandidate = { provider: 'account' | 'opendesign'; baseUrl: string; key: string };
+
+async function readSpatialCredentials(
+  store: WorkspaceStore,
+  requestedProvider?: string,
+): Promise<{ candidates: SpatialCandidate[]; fingerprint: string }> {
+  const gateway = gatewayFor(store);
+  const candidates: SpatialCandidate[] = [];
+
+  if (!requestedProvider || requestedProvider === 'account') {
+    const accountAccess = await gateway.account.controlAccess().catch(() => undefined);
+    if (accountAccess) {
+      candidates.push({ provider: 'account', baseUrl: accountAccess.baseUrl, key: accountAccess.key });
+    }
+  }
+  if (!requestedProvider || requestedProvider === 'opendesign') {
+    const cloudCred = await gateway.connections.resolveCredential('opendesign').catch(() => ({ key: '' }));
+    const cloudBase = await gateway.connections.baseUrl('opendesign').catch(() => undefined);
+    if (cloudCred.key && cloudBase) {
+      candidates.push({ provider: 'opendesign', baseUrl: cloudBase.replace(/\/+$/, ''), key: cloudCred.key });
+    }
+  }
+
+  if (candidates.length === 0) return { candidates, fingerprint: 'none' };
+  const hash = createHash('sha256');
+  for (const candidate of candidates) {
+    hash.update(`${candidate.provider}\0${candidate.baseUrl}\0${candidate.key}\0`);
+  }
+  return { candidates, fingerprint: hash.digest('hex').slice(0, 16) };
+}
+
+async function filterAvailableCandidates(
+  store: WorkspaceStore,
+  candidates: SpatialCandidate[],
+): Promise<SpatialCandidate[]> {
+  if (!candidates.some(candidate => candidate.provider === 'account')) return candidates;
+  const gateway = gatewayFor(store);
+  const status = await gateway.status().catch(() => undefined);
+  const accountState = status?.providers.find(p => p.id === 'account');
+  // Server `/api/v1/media/models` enforces per-user spatial model entitlement; probe whenever signed in.
+  const accountAvailable = !accountState || accountState.available;
+  return accountAvailable ? candidates : candidates.filter(candidate => candidate.provider !== 'account');
+}
+
+function setBoundedCache(
+  cache: Map<string, { at: number; result: Resolved3dEndpoint | null }>,
+  keyPrefix: string,
+  key: string,
+  entry: { at: number; result: Resolved3dEndpoint | null },
+) {
+  // Release any prior credential's cached endpoint for this workspace/provider scope immediately on account switch or sign-out.
+  const scopePrefix = `${keyPrefix}::`;
+  for (const existingKey of cache.keys()) {
+    if (existingKey !== key && existingKey.startsWith(scopePrefix)) {
+      cache.delete(existingKey);
+    }
+  }
+  if (cache.size >= 64) {
+    const cutoff = entry.at - DISCOVERY_CACHE_TTL_MS;
+    for (const [existingKey, existing] of cache) {
+      if (existing.at <= cutoff) cache.delete(existingKey);
+    }
+    if (cache.size >= 64) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+  cache.set(key, entry);
+}
+
+function discoveryFromEndpoint(endpoint: Resolved3dEndpoint | null | undefined): OpenDesign3dDiscovery {
+  if (!endpoint) return { available: false, models: [] };
+  return { available: true, provider: endpoint.provider, models: endpoint.models };
+}
+
 async function resolveSpatialEndpoint(
   store: WorkspaceStore,
   domain: '3d' | 'world',
@@ -181,36 +250,17 @@ async function resolveSpatialEndpoint(
   }
   if (requestedProvider === 'env') return null;
 
+  const { candidates: rawCandidates, fingerprint } = await readSpatialCredentials(store, requestedProvider);
   const cache = domain === 'world' ? worldDiscoveryCache : discoveryCache;
-  const cacheKey = `${(store.workspaceStore ?? store).directory}::${requestedProvider ?? '*'}`;
+  const keyPrefix = `${(store.workspaceStore ?? store).directory}::${requestedProvider ?? '*'}`;
+  const cacheKey = `${keyPrefix}::${fingerprint}`;
   const cached = !refresh ? cache.get(cacheKey) : undefined;
   if (cached && Date.now() - cached.at < DISCOVERY_CACHE_TTL_MS) {
     return cached.result;
   }
 
-  const gateway = gatewayFor(store);
+  const candidates = await filterAvailableCandidates(store, rawCandidates);
   const fetcher = resolveFetcher(store);
-  const candidates: { provider: 'account' | 'opendesign'; baseUrl: string; key: string }[] = [];
-
-  if (!requestedProvider || requestedProvider === 'account') {
-    const status = await gateway.status().catch(() => undefined);
-    const accountState = status?.providers.find(p => p.id === 'account');
-    const accountEntitled = !accountState || (accountState.available && accountState.mediaEntitlement !== 'not-included');
-    if (accountEntitled) {
-      const accountAccess = await gateway.account.controlAccess().catch(() => undefined);
-      if (accountAccess) {
-        candidates.push({ provider: 'account', baseUrl: accountAccess.baseUrl, key: accountAccess.key });
-      }
-    }
-  }
-  if (!requestedProvider || requestedProvider === 'opendesign') {
-    const cloudCred = await gateway.connections.resolveCredential('opendesign').catch(() => ({ key: '' }));
-    const cloudBase = await gateway.connections.baseUrl('opendesign').catch(() => undefined);
-    if (cloudCred.key && cloudBase) {
-      candidates.push({ provider: 'opendesign', baseUrl: cloudBase.replace(/\/+$/, ''), key: cloudCred.key });
-    }
-  }
-
   const loader = domain === 'world' ? cloudWorldModels : cloud3dModels;
   for (const candidate of candidates) {
     try {
@@ -223,7 +273,7 @@ async function resolveSpatialEndpoint(
           taskTimeoutMs,
           models,
         };
-        cache.set(cacheKey, { at: Date.now(), result: resolved });
+        setBoundedCache(cache, keyPrefix, cacheKey, { at: Date.now(), result: resolved });
         return resolved;
       }
     } catch {
@@ -231,7 +281,7 @@ async function resolveSpatialEndpoint(
     }
   }
 
-  cache.set(cacheKey, { at: Date.now(), result: null });
+  setBoundedCache(cache, keyPrefix, cacheKey, { at: Date.now(), result: null });
   return null;
 }
 
@@ -240,9 +290,7 @@ export async function discoverOpenDesign3d(
   refresh = false,
   requestedProvider?: string,
 ): Promise<OpenDesign3dDiscovery> {
-  const endpoint = await resolveSpatialEndpoint(store, '3d', refresh, requestedProvider);
-  if (!endpoint) return { available: false, models: [] };
-  return { available: true, provider: endpoint.provider, models: endpoint.models };
+  return discoveryFromEndpoint(await resolveSpatialEndpoint(store, '3d', refresh, requestedProvider));
 }
 
 export async function discoverOpenDesignWorld(
@@ -250,9 +298,7 @@ export async function discoverOpenDesignWorld(
   refresh = false,
   requestedProvider?: string,
 ): Promise<OpenDesign3dDiscovery> {
-  const endpoint = await resolveSpatialEndpoint(store, 'world', refresh, requestedProvider);
-  if (!endpoint) return { available: false, models: [] };
-  return { available: true, provider: endpoint.provider, models: endpoint.models };
+  return discoveryFromEndpoint(await resolveSpatialEndpoint(store, 'world', refresh, requestedProvider));
 }
 
 /** Discover both 3D asset and 3D world availability using one shared catalogue request per configured OpenDesign credential. */
@@ -262,7 +308,9 @@ export async function discoverOpenDesignSpatial(
 ): Promise<{ live3d: OpenDesign3dDiscovery; liveWorld: OpenDesign3dDiscovery }> {
   const env3d = readEnvConfig('OPENMOTION_TRIPO_ENABLED', 'OPENMOTION_TRIPO_API_KEY', 'OPENMOTION_TRIPO_KEY_FILE', 'OPENMOTION_TRIPO_BASE_URL');
   const envWorld = readEnvConfig('OPENMOTION_WORLD_ENABLED', 'OPENMOTION_WORLD_API_KEY', 'OPENMOTION_WORLD_KEY_FILE', 'OPENMOTION_WORLD_BASE_URL');
-  const cacheKey = `${(store.workspaceStore ?? store).directory}::*`;
+  const { candidates: rawCandidates, fingerprint } = await readSpatialCredentials(store);
+  const keyPrefix = `${(store.workspaceStore ?? store).directory}::*`;
+  const cacheKey = `${keyPrefix}::${fingerprint}`;
   const now = Date.now();
   const cached3d = !refresh && !env3d ? discoveryCache.get(cacheKey) : undefined;
   const cachedWorld = !refresh && !envWorld ? worldDiscoveryCache.get(cacheKey) : undefined;
@@ -270,30 +318,14 @@ export async function discoverOpenDesignSpatial(
   const hasFreshWorld = Boolean(envWorld || (cachedWorld && now - cachedWorld.at < DISCOVERY_CACHE_TTL_MS));
   if (hasFresh3d && hasFreshWorld) {
     return {
-      live3d: await discoverOpenDesign3d(store, false),
-      liveWorld: await discoverOpenDesignWorld(store, false),
+      live3d: env3d ? await discoverOpenDesign3d(store, false) : discoveryFromEndpoint(cached3d?.result),
+      liveWorld: envWorld ? await discoverOpenDesignWorld(store, false) : discoveryFromEndpoint(cachedWorld?.result),
     };
   }
 
+  const candidates = await filterAvailableCandidates(store, rawCandidates);
   const taskTimeoutMs = resolveTaskTimeoutMs();
-  const gateway = gatewayFor(store);
   const fetcher = resolveFetcher(store);
-  const candidates: { provider: 'account' | 'opendesign'; baseUrl: string; key: string }[] = [];
-
-  const status = await gateway.status().catch(() => undefined);
-  const accountState = status?.providers.find(p => p.id === 'account');
-  const accountEntitled = !accountState || (accountState.available && accountState.mediaEntitlement !== 'not-included');
-  if (accountEntitled) {
-    const accountAccess = await gateway.account.controlAccess().catch(() => undefined);
-    if (accountAccess) {
-      candidates.push({ provider: 'account', baseUrl: accountAccess.baseUrl, key: accountAccess.key });
-    }
-  }
-  const cloudCred = await gateway.connections.resolveCredential('opendesign').catch(() => ({ key: '' }));
-  const cloudBase = await gateway.connections.baseUrl('opendesign').catch(() => undefined);
-  if (cloudCred.key && cloudBase) {
-    candidates.push({ provider: 'opendesign', baseUrl: cloudBase.replace(/\/+$/, ''), key: cloudCred.key });
-  }
 
   let resolved3d: Resolved3dEndpoint | null = null;
   let resolvedWorld: Resolved3dEndpoint | null = null;
@@ -313,8 +345,8 @@ export async function discoverOpenDesignSpatial(
   }
 
   const stamp = Date.now();
-  if (!env3d) discoveryCache.set(cacheKey, { at: stamp, result: resolved3d });
-  if (!envWorld) worldDiscoveryCache.set(cacheKey, { at: stamp, result: resolvedWorld });
+  if (!env3d) setBoundedCache(discoveryCache, keyPrefix, cacheKey, { at: stamp, result: resolved3d });
+  if (!envWorld) setBoundedCache(worldDiscoveryCache, keyPrefix, cacheKey, { at: stamp, result: resolvedWorld });
 
   return {
     live3d: env3d
@@ -435,78 +467,17 @@ async function tripoJson<T = any>(
   }
   if (!res.ok) {
     const detail = parsed?.error?.message || parsed?.error || parsed?.message || parsed?.detail || text.slice(0, 300);
-    const upstreamCode = typeof parsed?.error?.code === 'string'
-      ? parsed.error.code
-      : typeof parsed?.code === 'string' ? parsed.code : undefined;
-    throw new ProviderError(`3D gateway HTTP ${res.status} on ${endpoint}: ${String(detail)}`, res.status, upstreamCode, 'api');
+    const rawCode = boundedUpstreamCode(parsed?.error?.code)
+      ?? boundedUpstreamCode(parsed?.error?.error_code)
+      ?? boundedUpstreamCode(parsed?.error_code)
+      ?? boundedUpstreamCode(parsed?.code)
+      ?? boundedUpstreamCode(parsed?.error);
+    const upstreamCode = ((!rawCode || rawCode === 'provider_error') && isExplicitSafetyRejectionText(typeof detail === 'string' ? detail : undefined))
+      ? 'content_policy_violation'
+      : rawCode;
+    throw new ProviderError(`3D gateway HTTP ${res.status} on ${endpoint}`, res.status, upstreamCode, 'api');
   }
   return parsed as T;
-}
-
-function detectReferenceImageMime(bytes: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | undefined {
-  if (bytes.length >= 8
-    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
-    return 'image/png';
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 12
-    && bytes.toString('ascii', 0, 4) === 'RIFF'
-    && bytes.toString('ascii', 8, 12) === 'WEBP') {
-    return 'image/webp';
-  }
-  return undefined;
-}
-
-const EXT_BY_MIME: Record<'image/png' | 'image/jpeg' | 'image/webp', string> = {
-  'image/png': '.png',
-  'image/jpeg': '.jpg',
-  'image/webp': '.webp',
-};
-
-async function prepareUploadReferenceBytes(filePath: string): Promise<{ bytes: Buffer; contentType: string; filename: string }> {
-  const info = await stat(filePath);
-  if (info.size <= 0 || info.size > MAX_REFERENCE_IMAGE_BYTES) {
-    throw new Error(`3D reference image must be between 1 byte and 20 MiB (got ${info.size} bytes)`);
-  }
-  let bytes = await readFile(filePath);
-  const detectedMime = detectReferenceImageMime(bytes);
-  if (!detectedMime) {
-    throw new Error('3D reference asset must be a PNG, JPEG, or WebP image');
-  }
-  let contentType: string = detectedMime;
-  const ext = path.extname(filePath).toLowerCase();
-  const base = path.parse(path.basename(filePath)).name || 'reference';
-  let filename = MIME_BY_EXT[ext] === detectedMime ? path.basename(filePath) : `${base}${EXT_BY_MIME[detectedMime]}`;
-
-  // AMR /api/v1/media/uploads rejects >2MB 2K PNGs with HTTP 413 asset_too_large; transcode large references cleanly to JPEG.
-  if (bytes.length > 1_800_000 && (contentType === 'image/png' || contentType === 'image/webp' || contentType === 'image/jpeg')) {
-    const tmpOut = path.join(os.tmpdir(), `om-3d-ref-${randomUUID()}.jpg`);
-    try {
-      const { execFile } = await import('node:child_process');
-      const { promisify } = await import('node:util');
-      const execFileAsync = promisify(execFile);
-      if (process.platform === 'darwin') {
-        await execFileAsync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '86', '-Z', '1536', filePath, '--out', tmpOut], { timeout: 15_000 });
-      } else {
-        const { ffmpeg } = verificationBinaries();
-        await execFileAsync(ffmpeg, ['-y', '-i', filePath, '-vf', "scale='min(1536,iw)':'min(1536,ih)':force_original_aspect_ratio=decrease", '-q:v', '4', tmpOut], { timeout: 15_000 });
-      }
-      const compressed = await readFile(tmpOut);
-      if (compressed.length > 0 && compressed.length < bytes.length) {
-        bytes = compressed;
-        contentType = 'image/jpeg';
-        filename = `${path.parse(filename).name}.jpg`;
-      }
-    } catch {
-      // Fall back to original bytes if local transcoder is unavailable
-    } finally {
-      await rm(tmpOut, { force: true }).catch(() => {});
-    }
-  }
-  return { bytes, contentType, filename };
 }
 
 async function uploadReferenceImage(
@@ -515,51 +486,73 @@ async function uploadReferenceImage(
   filePath: string,
   idempotencyKey: string,
 ): Promise<string> {
-  const { bytes, contentType, filename } = await prepareUploadReferenceBytes(filePath);
+  const info = await stat(filePath);
+  if (info.size <= 0 || info.size > MAX_REFERENCE_IMAGE_BYTES) {
+    throw new Error(`3D reference image must be between 1 byte and 30 MiB (got ${info.size} bytes)`);
+  }
+  const bytes = await readFile(filePath);
+  const detectedMime = detectReferenceImageMime(bytes);
+  if (!detectedMime) {
+    throw new Error('3D reference asset must be a PNG, JPEG, or WebP image');
+  }
   config.telemetry?.report('uploading');
 
-  const created = await tripoJson<any>(fetcher, config, '/api/v1/media/uploads', {
-    method: 'POST',
-    headers: { 'Idempotency-Key': `${idempotencyKey}-upload` },
-    body: JSON.stringify({
-      filename,
-      mime_type: contentType,
-      content_type: contentType,
-      size_bytes: bytes.length,
-    }),
-  });
-  const uploadId = created.asset_id ?? created.id ?? created.upload_id;
-  const uploadUrl = created.upload_url ?? created.upload?.url;
-  if (typeof uploadId !== 'string' || !uploadId || typeof uploadUrl !== 'string' || !uploadUrl.startsWith('https://')) {
-    throw new Error(`3D image upload init returned unexpected payload: ${JSON.stringify(created).slice(0, 300)}`);
-  }
+  const { assetId } = await uploadOpenDesignReference({
+    origin: config.baseUrl,
+    bytes,
+    filename: path.basename(filePath),
+    budgetBytes: OPEN_DESIGN_UPLOAD_SOFT_BUDGET_BYTES,
+    transport: {
+      uploadAttempt: async (prepared, keySuffix) => {
+        const created = await tripoJson<any>(fetcher, config, '/api/v1/media/uploads', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': `${idempotencyKey}-upload${keySuffix}` },
+          body: JSON.stringify({
+            filename: prepared.filename,
+            mime_type: prepared.mimeType,
+            content_type: prepared.mimeType,
+            size_bytes: prepared.bytes.length,
+          }),
+        });
+        const uploadId = created.asset_id ?? created.id ?? created.upload_id;
+        const uploadUrl = created.upload_url ?? created.upload?.url;
+        if (typeof uploadId !== 'string' || !uploadId || typeof uploadUrl !== 'string' || !uploadUrl.startsWith('https://')) {
+          throw new Error(`3D image upload init returned unexpected payload: ${JSON.stringify(created).slice(0, 300)}`);
+        }
 
-  const putHeaders: Record<string, string> = { 'Content-Type': contentType, 'Content-Length': String(bytes.length) };
-  if (created.upload?.headers && typeof created.upload.headers === 'object') {
-    for (const [k, v] of Object.entries(created.upload.headers)) {
-      if (typeof v === 'string' && !/^authorization$/i.test(k)) putHeaders[k] = v;
-    }
-  }
-  const putRes = await fetcher(uploadUrl, {
-    method: 'PUT',
-    headers: putHeaders,
-    body: new Uint8Array(bytes),
-    redirect: 'error',
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (!putRes.ok) {
-    throw withErrorMeta(new Error(`3D reference image PUT failed with HTTP ${putRes.status}`), {
-      status: putRes.status,
-      errorSource: 'storage',
-    });
-  }
+        const putHeaders: Record<string, string> = {
+          'Content-Type': prepared.mimeType,
+          'Content-Length': String(prepared.bytes.length),
+        };
+        if (created.upload?.headers && typeof created.upload.headers === 'object') {
+          for (const [k, v] of Object.entries(created.upload.headers)) {
+            if (typeof v === 'string' && !/^authorization$/i.test(k)) putHeaders[k] = v;
+          }
+        }
+        const putRes = await fetcher(uploadUrl, {
+          method: 'PUT',
+          headers: putHeaders,
+          body: new Uint8Array(prepared.bytes),
+          redirect: 'error',
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (!putRes.ok) {
+          throw withErrorMeta(new Error(`3D reference image PUT failed with HTTP ${putRes.status}`), {
+            status: putRes.status,
+            errorSource: 'storage',
+          });
+        }
 
-  await tripoJson(fetcher, config, `/api/v1/media/uploads/${encodeURIComponent(uploadId)}/commit`, {
-    method: 'POST',
-    headers: { 'Idempotency-Key': `${idempotencyKey}-commit` },
-    body: JSON.stringify({}),
+        await tripoJson(fetcher, config, `/api/v1/media/uploads/${encodeURIComponent(uploadId)}/commit`, {
+          method: 'POST',
+          headers: { 'Idempotency-Key': `${idempotencyKey}-commit${keySuffix}` },
+          body: JSON.stringify({}),
+        });
+        return String(uploadId);
+      },
+    },
   });
-  return String(uploadId);
+  return assetId;
 }
 
 type TripoArtifact = {
@@ -630,6 +623,7 @@ async function submitAndWaitTask(
   config.telemetry?.report('polling', { pipelineStep, mode, remoteId: taskId });
   const deadline = Date.now() + config.taskTimeoutMs;
   const pollController = new AbortController();
+  let lastReportedProgress: number | undefined;
   while (Date.now() < deadline) {
     const polled = await retryRead(
       () => tripoJson<any>(fetcher, config, `${taskBasePath}/${encodeURIComponent(taskId)}`),
@@ -638,19 +632,34 @@ async function submitAndWaitTask(
       async () => { config.telemetry?.report('reconnecting', { pipelineStep, mode, remoteId: taskId }); },
       async () => { config.telemetry?.report('polling', { pipelineStep, mode, remoteId: taskId }); },
     );
+    const rawProgress = typeof polled.progress === 'number' ? polled.progress : Number(polled.progress);
+    if (Number.isFinite(rawProgress) && rawProgress >= 0 && rawProgress <= 100) {
+      const normalizedProgress = Math.round(rawProgress);
+      if (normalizedProgress !== lastReportedProgress) {
+        lastReportedProgress = normalizedProgress;
+        config.telemetry?.report('polling', { pipelineStep, mode, remoteId: taskId, progress: normalizedProgress });
+      }
+    }
     const status = String(polled.status ?? polled.state ?? '').toLowerCase();
     if (status === 'succeeded' || status === 'completed' || status === 'success') {
       const artifacts = Array.isArray(polled.artifacts) ? polled.artifacts : [];
       return { taskId, status, artifacts, raw: polled };
     }
-    if (status === 'failed' || status === 'cancelled' || status === 'canceled' || status === 'error') {
+    if (status === 'failed' || status === 'expired' || status === 'cancelled' || status === 'canceled' || status === 'error') {
       const errMsg = polled?.error?.message || polled?.error || polled?.message || status;
-      const upstreamCode = typeof polled?.error?.code === 'string'
-        ? polled.error.code
-        : typeof polled?.code === 'string' ? polled.code : undefined;
+      const explicitCode = boundedUpstreamCode(polled?.error?.code)
+        ?? boundedUpstreamCode(polled?.error?.error_code)
+        ?? boundedUpstreamCode(polled?.error_code)
+        ?? boundedUpstreamCode(polled?.code)
+        ?? boundedUpstreamCode(polled?.error);
+      const upstreamCode = resolveRemoteTaskUpstreamCode(
+        status,
+        { code: explicitCode, message: typeof errMsg === 'string' ? errMsg : undefined },
+        'expired',
+      );
       config.telemetry?.report('remote_failed', { pipelineStep, mode, remoteId: taskId, remoteTerminal: true });
       throw withErrorMeta(
-        new Error(`3D task ${taskId} (${String(payload.operation ?? 'unknown')}) ${status}: ${String(errMsg)}`),
+        new Error(`3D task ${taskId} (${String(payload.operation ?? 'unknown')}) ${status}; the remote task is terminal`),
         { ...(upstreamCode ? { upstreamCode } : {}), errorSource: 'api' },
       );
     }

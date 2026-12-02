@@ -1,5 +1,7 @@
 import type { ComponentType } from 'react';
+import { readWorkspacePage } from '../motion/workspacePageRouting';
 import { lazyWithChunkReload } from '../utils/chunkReload';
+import { resolveActiveWorkspaceRoute } from './routeRegistry';
 
 /**
  * Canonical source paths (relative to `studio/src/`) for lazy-loaded workspace
@@ -75,6 +77,58 @@ export function preloadWorkspacePage(key: LazyPageKey): void {
   const load = preloaders.get(key);
   if (!load) return;
   void load().catch(() => {});
+}
+
+/**
+ * Resolve the lazy page chunk key for an initial URL using the canonical
+ * `readWorkspacePage` + `resolveActiveWorkspaceRoute` tables so initial route
+ * preloading cannot drift from `RouteViewport`.
+ */
+export function resolveInitialRoutePreloadKey(pathname: string, search: string, hash = ''): LazyPageKey | null {
+  const query = new URLSearchParams(search);
+  if (query.get('hostChrome') === '1') return null;
+  const page = readWorkspacePage(search, hash, pathname);
+  const route = resolveActiveWorkspaceRoute(page, {
+    templatesPage: page.templates,
+    standaloneMcp: page.settings === 'mcp' && !page.mcpInSettings,
+  });
+  switch (route.id) {
+    case 'explore': return 'explore';
+    case 'agent':
+    case 'game':
+      // RouteViewport mounts LazySuperAgentWorkspace for both agent and game routes.
+      return 'agent';
+    case 'assets': return 'assets';
+    case 'skills':
+      // RouteViewport renders LazyScenarioHub for the ads specialty and LazySkillsPage otherwise.
+      return page.specialty?.id === 'ads' && !page.skills ? 'scenarioHub' : 'skills';
+    case 'design': return page.designProject ? 'designEditor' : 'design';
+    case 'brand-kit': return 'brandKit';
+    case 'settings': return 'settings';
+    case 'mcp': return 'mcp';
+    case 'motion': return 'motion';
+    case 'cinema': return 'cinema';
+    case 'model-hub': return 'modelHub';
+    case 'model-overview': return 'modelOverview';
+    case 'scenarios': return 'scenarioHub';
+    case 'scenario': return 'scenario';
+    case 'studio': return 'creative';
+    case 'templates':
+    case 'editor':
+      return null;
+  }
+}
+
+/**
+ * Eagerly start loading the active route's lazy chunk in parallel with locale
+ * hydration and React boot so the initial page does not serialize behind
+ * `ensureLocaleLoaded` or `LegacyQueryRedirect`.
+ */
+export function preloadInitialRouteForLocation(pathname: string, search: string, hash = ''): void {
+  const key = resolveInitialRoutePreloadKey(pathname, search, hash);
+  if (!key) return;
+  const load = preloaders.get(key);
+  if (load) void load().catch(() => {});
 }
 
 /** Map a top-bar studio or navigation id to its lazy chunk(s) and warm them. */

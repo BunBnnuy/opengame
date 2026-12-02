@@ -15,9 +15,17 @@ import {
 } from '../shared/agent-runtimes.ts';
 import { isMain } from '../shared/entry.ts';
 import { localAgents, type AgentDefinition, type LocalAgent } from '../shared/local-agents.ts';
-import { countUnifiedDiffStats, type SuperAgentFileOperation, type SuperAgentPlanEntry, type SuperAgentUsage } from '../shared/super-agent.ts';
+import {
+  countUnifiedDiffStats,
+  normalizeSuperAgentMessagePhase,
+  type SuperAgentFileOperation,
+  type SuperAgentMessagePhase,
+  type SuperAgentPlanEntry,
+  type SuperAgentUsage,
+} from '../shared/super-agent.ts';
+import { adoptAgentProcess, agentInvocation, claudeCliInvocation, withCallerSurfaceEnv } from './agent-discovery.ts';
 import { consumeSseFrames, sanitizeServiceError } from './agent-service-adapter.ts';
-import { AssetAgentRpc } from './asset-chat.ts';
+import { AssetAgentRpc, codexAppServerArgs } from './asset-chat.ts';
 import { LocalAgentDirectory, resolveLocalAgent } from './local-agents.ts';
 import type { ClaudeTurnRunner } from './super-agent.ts';
 import {
@@ -127,7 +135,7 @@ const bridgeClaudeRunner: ClaudeTurnRunner = async ({
   signal,
 }) => {
   signal.throwIfAborted();
-  const args = [
+  const baseArgs = [
     '-p',
     '--output-format', 'stream-json',
     '--verbose',
@@ -135,12 +143,14 @@ const bridgeClaudeRunner: ClaudeTurnRunner = async ({
     '--mcp-config', mcpConfigPath,
     '--strict-mcp-config',
     '--allowedTools', 'mcp__openmotion__*',
-    '--append-system-prompt', instructions,
     ...(model ? ['--model', model] : []),
     ...(threadId ? ['--resume', threadId] : []),
   ];
+  const { command, stdinPrompt } = await claudeCliInvocation(bin, baseArgs, instructions, prompt);
+  signal.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const spawnOptions = withCallerSurfaceEnv(command.spawnOptions, 'studio_super_agent');
+    const child = adoptAgentProcess(spawn(command.bin, command.args, { ...spawnOptions, cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }), spawnOptions);
     let buffer = '';
     let stderr = '';
     let settled = false;
@@ -201,7 +211,7 @@ const bridgeClaudeRunner: ClaudeTurnRunner = async ({
       }, fail);
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(prompt);
+    child.stdin.end(stdinPrompt);
   });
 };
 
@@ -460,6 +470,7 @@ export async function startAgentBridge(options: AgentBridgeOptions): Promise<Age
       }
 
       if (dispatch.engine === 'codex') {
+        const command = await agentInvocation(bin, codexAppServerArgs, { allowShell: true });
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           let rpc: AssetAgentRpc | undefined;
@@ -476,9 +487,10 @@ export async function startAgentBridge(options: AgentBridgeOptions): Promise<Age
           };
           runController.signal.addEventListener('abort', onAbort, { once: true });
           killActive = () => rpc?.close();
+          const codexMessagePhases = new Map<string, SuperAgentMessagePhase>();
 
           rpc = new (options.rpcFactory ?? AssetAgentRpc)(
-            bin,
+            command.bin,
             execCwd,
             async message => {
               const { method, params: p = {}, id } = message;
@@ -518,6 +530,9 @@ export async function startAgentBridge(options: AgentBridgeOptions): Promise<Age
                     messageId: String(p.itemId || 'reasoning'),
                     delta: String(p.delta ?? ''),
                   });
+                } else if (method === 'item/started' && p.item?.type === 'agentMessage') {
+                  const phase = normalizeSuperAgentMessagePhase(p.item.phase);
+                  if (phase && p.item.id) codexMessagePhases.set(String(p.item.id), phase);
                 } else if (method === 'item/started' && p.item && ['commandExecution', 'fileChange', 'webSearch'].includes(p.item.type)) {
                   const it = p.item;
                   await sendRunEvent(dispatch.runId, {
@@ -531,16 +546,23 @@ export async function startAgentBridge(options: AgentBridgeOptions): Promise<Age
                         : { changes: it.changes },
                   });
                 } else if (method === 'item/agentMessage/delta') {
+                  const msgId = String(p.itemId || 'assistant');
+                  const phase = codexMessagePhases.get(msgId);
                   await sendRunEvent(dispatch.runId, {
                     type: 'message.delta',
-                    messageId: String(p.itemId || 'assistant'),
+                    messageId: msgId,
                     delta: String(p.delta ?? ''),
+                    ...(phase ? { phase } : {}),
                   });
                 } else if (method === 'item/completed' && p.item?.type === 'agentMessage') {
+                  const msgId = String(p.item.id || 'assistant');
+                  const phase = normalizeSuperAgentMessagePhase(p.item.phase) ?? codexMessagePhases.get(msgId);
+                  codexMessagePhases.delete(msgId);
                   await sendRunEvent(dispatch.runId, {
                     type: 'message.complete',
-                    messageId: String(p.item.id || 'assistant'),
+                    messageId: msgId,
                     text: String(p.item.text ?? ''),
+                    ...(phase ? { phase } : {}),
                   });
                 } else if (method === 'item/completed' && p.item?.type === 'reasoning') {
                   const summaryParts = Array.isArray(p.item.summary) ? p.item.summary.map((s: any) => String(s?.text ?? s ?? '')).filter(Boolean) : [];
@@ -636,6 +658,8 @@ export async function startAgentBridge(options: AgentBridgeOptions): Promise<Age
                 finish(err);
               }
             },
+            command.args,
+            withCallerSurfaceEnv(command.spawnOptions, 'studio_super_agent'),
           );
 
           void (async () => {

@@ -10,8 +10,9 @@ import path from "node:path";
 import React, { act } from "react";
 import { compile } from "tailwindcss";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { Button, type ButtonSize, type ButtonVariant } from "open-design-ui/button";
+import { buttonBase, buttonClasses, buttonSizes, buttonVariants, Button, type ButtonSize, type ButtonVariant } from "open-design-ui/button";
 import { IconButton } from "open-design-ui/icon-button";
+import { cn } from "./cn";
 import { Tab, Tabs, TabsList } from "./Tabs";
 import { cleanupMounted, mountHost } from "./mountHost.testHelpers";
 import { isTypingTarget } from "../../utils/typingTarget";
@@ -97,6 +98,29 @@ describe("Button classes", () => {
 
     expect(classes).toContain("text-step-11");
     expect(classes).not.toContain("text-step-12");
+  });
+
+  it("memoizes buttonClasses identically to fresh tailwind-merge results", () => {
+    for (const variant of [...VARIANTS, "plain"] as ButtonVariant[]) {
+      for (const size of SIZES) {
+        const expected = variant === "plain"
+          ? cn(buttonVariants.plain)
+          : cn(buttonBase, buttonVariants[variant], buttonSizes[size]);
+        expect(buttonClasses(variant, buttonSizes[size])).toBe(expected);
+        expect(buttonClasses(variant, buttonSizes[size])).toBe(expected);
+
+        const customExpected = variant === "plain"
+          ? cn(buttonVariants.plain, "text-step-11 h-auto")
+          : cn(buttonBase, buttonVariants[variant], buttonSizes[size], "text-step-11 h-auto");
+        expect(buttonClasses(variant, buttonSizes[size], "text-step-11 h-auto")).toBe(customExpected);
+      }
+    }
+
+    // Exercise bounded cache eviction without corrupting subsequent lookups.
+    for (let i = 0; i < 550; i++) {
+      expect(buttonClasses("ghost", buttonSizes.sm, `custom-btn-${i}`)).toContain(`custom-btn-${i}`);
+    }
+    expect(buttonClasses("primary", buttonSizes.md, "text-step-11")).not.toContain("text-step-12");
   });
 
   it("keeps every interactive look reachable without a pointer", () => {

@@ -1,7 +1,11 @@
 import { brandKitToolArguments } from './brand-kit-tool.ts';
 
 const uuid = { type: 'string', pattern: '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' };
-const requestId = { type: 'string', pattern: '^[\\w-]{1,100}$' };
+const requestId = {
+  type: 'string',
+  pattern: '^[\\w-]{1,100}$',
+  description: 'Unique idempotency key for this specific request. Generate a fresh unique requestId (such as a new UUID) for every new generation, edit, or variant; only reuse the exact same requestId when retrying an identical call after a timeout.',
+};
 const projectId = { type: 'string', pattern: '^(project|[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})$' };
 const capabilityId = { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,80}$' };
 const object = <T extends Record<string, unknown>>(properties: T, required: string[] = []) => ({
@@ -11,17 +15,23 @@ const object = <T extends Record<string, unknown>>(properties: T, required: stri
   additionalProperties: false,
 });
 const reference = object({ assetId: uuid, versionId: uuid }, ['assetId', 'versionId']);
+const animation = { type: 'string', minLength: 1, maxLength: 512 };
+const workspacePath = { type: 'string', minLength: 1, maxLength: 2048 };
+const catalogId = { type: 'string', minLength: 1, maxLength: 256 };
+const catalogQuery = { type: 'string', maxLength: 200 };
+const catalogDimension = { enum: ['2d', '3d'] };
+const catalogCursor = { type: 'string', minLength: 36, maxLength: 36, description: 'Pass the previous nextCursor with the same query and dimension. A null nextCursor ends the results.' };
 
 export const capabilityDiscoverActions = ['list', 'describe', 'quote', 'providers', 'models'] as const;
 export const capabilityRunActions = ['run'] as const;
 export const jobManageActions = ['list', 'status', 'cancel', 'retry_save', 'resume'] as const;
-export const assetManageActions = ['list', 'get', 'read', 'import', 'update', 'import_to_project', 'brand_kit'] as const;
+export const assetManageActions = ['list', 'get', 'read', 'import', 'update', 'import_to_project', 'brand_kit', 'present_asset', 'browse_models', 'search_models', 'acquire_model'] as const;
 
 export const capabilityDiscoverTool = {
   name: 'openmotion_capability_discover',
   title: 'OpenMotion · Capability Discover',
   description:
-    'Discover the Unified Capability Center shared by Studio GUI and MCP. Call action=list for a compact menu of live atomic and generative capabilities (such as remove-background, image-blend, relight, camera-control, multi-shot, native-audio, text-to-image, text-to-video, music, sound-effects, speech, asr-transcribe, 3d-asset, 3d-world), provider availability, account mediaEntitlement and settingsHandoff; set includeComingSoon=true only when inspecting upcoming capabilities. Call action=describe with capabilityId to read its dynamic options schema, reference count limits, compatible configured models and cost/approval policy before running. Call action=quote with capabilityId (and optional options/parameters/model) to preview spend tier, estimated credits and approval requirements before submitting high-cost work. Call action=providers (with optional provider for its setup guide) or action=models to inspect raw BYOK/Cloud models when no dedicated capability applies. Prefer dedicated atomic capabilities over simulating edits with generic model prompts.',
+    'Discover the Unified Capability Center shared by Studio GUI and MCP. Call action=list for a compact menu of live atomic and generative capabilities (such as remove-background, image-blend, relight, camera-control, multi-shot, native-audio, text-to-image, text-to-video, music, sound-effects, speech, asr-transcribe, 3d-asset, 3d-world), provider availability, account mediaEntitlement and settingsHandoff; set includeComingSoon=true only when inspecting upcoming capabilities. Call action=describe with capabilityId to read its dynamic options schema, reference count limits, compatible configured models (including server-published description, recommendedCapabilities tags and maxInputImages so you can pick a task-specific or newly launched model directly, or omit model to use the fast/stable default fallback) and cost/approval policy before running. Call action=quote with capabilityId (and optional options/parameters/model) to preview spend tier, estimated credits and approval requirements before submitting high-cost work. Call action=providers (with optional provider for its setup guide) or action=models to inspect raw BYOK/Cloud models when no dedicated capability applies. Prefer dedicated atomic capabilities over simulating edits with generic model prompts.',
   inputSchema: {
     ...object(
       {
@@ -33,6 +43,7 @@ export const capabilityDiscoverTool = {
         model: { type: 'string', minLength: 1, maxLength: 300 },
         options: { type: 'object', additionalProperties: true },
         parameters: { type: 'object', additionalProperties: true },
+        referenceCount: { type: 'integer', minimum: 0, maximum: 20 },
         query: { type: 'string', maxLength: 200 },
         refresh: { type: 'boolean' },
         offset: { type: 'integer', minimum: 0 },
@@ -60,7 +71,7 @@ export const capabilityRunTool = {
   name: 'openmotion_capability_run',
   title: 'OpenMotion · Capability Run',
   description:
-    'Execute a registered capability from the Unified Capability Center (preferred: supply capabilityId such as remove-background, relight, character, camera-control, multi-shot, native-audio, text-to-image, image-edit, text-to-video, image-to-video, music, sound-effects, speech, asr-transcribe, 3d-asset, or 3d-world) or run a configured model directly when no dedicated capability fits. Routes transparently to the active executor (OpenDesign Cloud/account model, BYOK model, dedicated small model, domain service or local script) while recording capabilityId, options, model and pinned asset version provenance in Workspace Assets. Requires a stable requestId; never resubmit a paid task with a new requestId on timeout—for async job capabilities poll or recover through openmotion_job_manage, and for long-running script capabilities (3d-asset, 3d-world) re-invoke openmotion_capability_run with the exact same requestId and inputs to resume from its saved remote task checkpoint without re-billing.',
+    'Execute a registered capability from the Unified Capability Center (preferred: supply capabilityId such as remove-background, relight, character, camera-control, multi-shot, native-audio, text-to-image, image-edit, text-to-video, image-to-video, music, sound-effects, speech, asr-transcribe, 3d-asset, or 3d-world) or run a configured model directly when no dedicated capability fits. Routes transparently to the active executor (OpenDesign Cloud/account model, BYOK model, dedicated small model, domain service or local script) while recording capabilityId, options, model and pinned asset version provenance in Workspace Assets. Requires a unique requestId for every distinct generation, edit, or variant (generate a fresh UUID when changing prompt, references, or options); never resubmit an identical timed-out paid task with a new requestId—for async job capabilities poll or recover through openmotion_job_manage, and for long-running script capabilities (3d-asset, 3d-world) re-invoke openmotion_capability_run with the exact same requestId and inputs to resume from its saved remote task checkpoint without re-billing.',
   inputSchema: object(
     {
       action: { enum: [...capabilityRunActions] },
@@ -91,7 +102,7 @@ export const jobManageTool = {
   name: 'openmotion_job_manage',
   title: 'OpenMotion · Job Manage',
   description:
-    'Unified async job lifecycle manager across Workspace Assets and project media tasks. list returns recent jobs (optionally filtered by projectId or conversationId); status reads one jobId; cancel requests cancellation; retry_save saves retained local outputs (savePending=true) without another model call; resume rechecks an eligible interrupted Cloud task or account image download without another paid submission.',
+    'Unified async job lifecycle manager across Workspace Assets and project media tasks. list returns recent jobs (optionally filtered by projectId or conversationId); status reads one jobId; cancel requests cancellation; retry_save saves retained local outputs (savePending=true) without another model call; resume rechecks an eligible interrupted Cloud or OpenDesign account media task (image, video, audio) without another paid submission.',
   inputSchema: {
     ...object(
       {
@@ -124,11 +135,18 @@ export const assetManageTool = {
   name: 'openmotion_asset_manage',
   title: 'OpenMotion · Asset Manage',
   description:
-    'Pure Workspace Asset, immutable version, capability provenance and Brand Kit manager, decoupled from generation and job polling. list/get inspect assets, versions, capabilityId/capabilityOptions and parent/reference provenance; read returns bounded image previews, video frames or 16 kHz audio clips for a pinned assetId+versionId, or composites 1–12 pinned image items into one contact sheet PNG (optional maxEdge 128–1024); import copies a real local file (max 500 MB); update renames, trashes/restores or switches currentVersionId while retaining history; import_to_project copies a pinned version into a target project without altering its timeline; brand_kit manages style-only Brand Kits.',
+    'browse_models opens the free game asset catalog in a Studio conversation. For browse_models or search_models use dimension=2d for sprites, tiles and UI art or dimension=3d (default) for models. An empty query browses featured assets for that dimension. acquire_model takes the selected downloadable id and conversationId and presents a local preview. For a source-only item or failed download, follow the provider handoff in openmotion://workflow/game/sourcing using the result’s sourceUrl. ' +
+    'Manage workspace assets, immutable versions, capability provenance and Brand Kits. present_asset adds a reopenable preview to an explicitly selected Studio conversationId. Supply pinned library assetId and versionId, or a relative path to a supported image, audio, video, model or sprite atlas in that conversation’s workspace. For GLB files, optionally pass an exact embedded animation name. list/get inspect assets, versions, capabilityId/capabilityOptions and parent/reference provenance; read returns bounded image previews, video frames or 16 kHz audio clips for a pinned assetId+versionId, or composites 1–12 pinned image items into one contact sheet PNG (optional maxEdge 128–1024); import copies a real local file (max 500 MB); update renames, trashes/restores or switches currentVersionId while retaining history; import_to_project copies a pinned version into a target project without altering its timeline; brand_kit manages style-only Brand Kits.',
   inputSchema: {
     ...object(
       {
         action: { enum: [...assetManageActions] },
+        id: catalogId,
+        dimension: catalogDimension,
+        cursor: catalogCursor,
+        conversationId: uuid,
+        animation,
+        path: workspacePath,
         requestId,
         assetId: uuid,
         versionId: uuid,
@@ -168,6 +186,11 @@ export const assetManageTool = {
         required,
         additionalProperties: true,
       })),
+      object({ action: { enum: ['present_asset'] }, conversationId: uuid, requestId, assetId: uuid, versionId: uuid, animation }, ['action', 'conversationId', 'assetId', 'versionId']),
+      object({ action: { enum: ['present_asset'] }, conversationId: uuid, requestId, path: workspacePath, animation }, ['action', 'conversationId', 'path']),
+      object({ action: { enum: ['browse_models'] }, conversationId: uuid, requestId, query: catalogQuery, dimension: catalogDimension }, ['action', 'conversationId']),
+      object({ action: { enum: ['search_models'] }, conversationId: uuid, requestId, query: catalogQuery, dimension: catalogDimension, cursor: catalogCursor }, ['action', 'query']),
+      object({ action: { enum: ['acquire_model'] }, conversationId: uuid, requestId, id: catalogId }, ['action', 'conversationId', 'id']),
       {
         type: 'object',
         properties: { action: { enum: ['read'] } },
@@ -176,7 +199,7 @@ export const assetManageTool = {
       },
     ],
   },
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
 };
 
 export const capabilityMetaTools = [

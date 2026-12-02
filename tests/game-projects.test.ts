@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
-import { GameProjects, GameRuntime, gameHttp, attachGameRooms, gameProjectsFor, starterLogic, dispatchGameTool, startGameBrowserPage } from '../game-projects.ts';
+import vm from 'node:vm';
+import { GameProjects, GameRuntime, gameHttp, attachGameRooms, gameProjectsFor, loadExternalPlayableFeed, starterLogic, dispatchGameTool, startGameBrowserPage, injectCocosChunkGuardHtml, inspectPublishPortability } from '../game-projects.ts';
+import { readCachedWebPublishShareStats } from '../gateway/web-publish.ts';
 import { gameTools } from '../shared/game-tools.ts';
 import { normalizeToolInput, phase1Tools, validateInput } from '../shared/phase1-tools.ts';
 import type { GameBrief } from '../shared/game-contract.ts';
@@ -116,6 +118,28 @@ test('templates are optional, read-only and remix into independent owned files',
   await service.interact('racer','favorite',true); assert.equal((await service.get('racer')).favorite,true);
 }));
 
+test('a one-click remix copies the template project files and briefs an in-place edit that keeps the copy playable',()=>fixture(async(service)=>{
+  const {game}=await service.create(brief),template=path.join(service.templates,'goose');
+  await mkdir(path.join(template,'assets'),{recursive:true});
+  await writeFile(path.join(template,'game.json'),JSON.stringify({...game,id:'goose',status:'published',source:'template'}));
+  await writeFile(path.join(template,'index.html'),'<title>Goose</title>');
+  await writeFile(path.join(template,'assets','goose.txt'),'honk');
+  const copy=await service.remix('goose',{ready:true});
+  // Ready immediately: the copy plays before any Agent turn.
+  assert.equal(copy.game.status,'ready'); assert.equal(copy.game.remixOf,'goose');
+  assert.equal((await service.read(copy.game.id,'index.html')).content,'<title>Goose</title>');
+  assert.equal((await service.read(copy.game.id,'assets/goose.txt')).content,'honk');
+  const handoff=await service.handoff(copy.game.id);
+  assert.match(handoff.agentInstruction,/copied from a complete, playable built-in template/);
+  assert.match(handoff.agentInstruction,/keep it playable while you work: do NOT set its status to "building"/);
+  assert.match(handoff.agentInstruction,/smallest in-place edits/);
+  assert.match(handoff.agentInstruction,/Verify once: openmotion_game_validate, then a single openmotion_game_playtest/);
+  // A game built from a brief has no template files to copy and keeps the full build workflow.
+  const scratch=await service.handoff(game.id);
+  assert.doesNotMatch(scratch.agentInstruction,/keep it playable while you work/);
+  assert.match(scratch.agentInstruction,/Use the openmotion-game Skill to build/);
+}));
+
 test('safe static/text paths reject traversal, metadata, symlinks, invalid batches and oversized text',()=>fixture(async(service,workspace)=>{
   const {game}=await service.create(brief);
   for(const unsafe of ['../outside','/index.html','assets/../../outside','assets\\outside','.state.json','assets/./a.js']) {
@@ -160,7 +184,8 @@ test('multiplayer validation, determinism, contract errors, CDN rules and public
 }));
 
 test('MCP game tools author single-player games and preserve access to existing multiplayer games',()=>fixture(async(service,workspace)=>{
-  assert.equal(gameTools.length,13);
+  assert.equal(gameTools.length,14);
+  assert.ok(gameTools.some(tool=>tool.name==='openmotion_game_tune'));
   for(const tool of gameTools) assert.match(tool.title,/^OpenMotion · /);
   validateInput(gameTools[0].inputSchema,brief);
   validateInput(gameTools[0].inputSchema,{prompt:brief.prompt});
@@ -893,7 +918,7 @@ test('headless capture reaches a playable canvas while background polling remain
     {path:'index.html',content:'<!doctype html><canvas id="game" width="1280" height="720"></canvas><script src="./client.js"></script>'},
     {path:'client.js',content:`const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');let heartbeats=0;
       window.__omGame={getState:()=>({running:true,heartbeats})};
-      function frame(){ctx.fillStyle='#246';ctx.fillRect(0,0,canvas.width,canvas.height);requestAnimationFrame(frame);}frame();
+      function frame(){ctx.fillStyle='#246';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#fbbf24';ctx.fillRect(240,180,320,240);requestAnimationFrame(frame);}frame();
       setInterval(()=>fetch('./heartbeat.txt?tick='+Date.now()).then(response=>{if(response.ok)heartbeats++;}).catch(()=>{}),100);`},
     {path:'heartbeat.txt',content:'alive'},
   ]);
@@ -1195,7 +1220,7 @@ test('actual headless join probe observes sockets and authoritative hooks withou
     assert.equal(window.__openmotionGameProbe.roomJoined,true);assert.equal(window.__openmotionGameProbe.joinedAtMs,420);
     now=6000;frames.shift()!();assert.equal(window.__openmotionGameProbe.joinedAtMs,420);
   }
-  assert(source.indexOf('const autoJoin=await page.evaluate')<source.indexOf('startGameBrowserPage(page, !!recording)'));
+  assert(source.indexOf('const autoJoin=await page.evaluate')<source.indexOf('startGameBrowserPage(page, !!recording'));
 });
 
 test('basic multiplayer starter auto-joins a generated room and exposes copy/start without room inputs',()=>fixture(async(service)=>{
@@ -1425,6 +1450,8 @@ test('headless playtest loads workspace asset versions via GET, HEAD, Range and 
   const {game}=await service.create(brief);
   await service.write(game.id,[{path:'index.html',content:`<!doctype html><canvas id="game" width="1280" height="720"></canvas>
     <script>
+      const g = document.getElementById('game').getContext('2d');
+      g.fillStyle = '#0f172a'; g.fillRect(0, 0, 1280, 720); g.fillStyle = '#38bdf8'; g.fillRect(200, 160, 400, 280);
       let state = null;
       window.__omGame = {getState: () => state};
       (async () => {
@@ -1455,6 +1482,8 @@ test('headless playtest lets native dialog form close modals while form-action n
   await service.write(game.id,[{path:'index.html',content:`<!doctype html><canvas id="game" width="640" height="360"></canvas>
     <dialog id="rules"><form method="dialog"><button id="close-btn">×</button></form></dialog>
     <script>
+      const g = document.getElementById('game').getContext('2d');
+      g.fillStyle = '#0f172a'; g.fillRect(0, 0, 640, 360); g.fillStyle = '#22c55e'; g.fillRect(100, 80, 220, 140);
       const d = document.getElementById('rules');
       d.showModal();
       const opened = d.open;
@@ -1469,6 +1498,8 @@ test('headless playtest lets native dialog form close modals while form-action n
   await service.write(game.id,[{path:'index.html',content:`<!doctype html><canvas id="game" width="640" height="360"></canvas>
     <form id="ext" action="https://example.com/collect" method="post"><button id="send">Send</button></form>
     <script>
+      const g = document.getElementById('game').getContext('2d');
+      g.fillStyle = '#0f172a'; g.fillRect(0, 0, 640, 360); g.fillStyle = '#f97316'; g.fillRect(100, 80, 220, 140);
       let blockedDirective = null;
       document.addEventListener('securitypolicyviolation', e => { blockedDirective = e.effectiveDirective; });
       document.getElementById('send').click();
@@ -1548,6 +1579,13 @@ test('built-in published template remixes keep a clean title and emit dual-path 
   assert.doesNotMatch(plain.agentInstruction,/Explicit parameter overrides vs template defaults/);
   assert.equal((await service.handoff(plain.game.id)).agentInstruction,plain.agentInstruction);
 
+  // 1-click remix promotes a pristine ready built-in template copy straight to ready, while overridden/WIP copies stay draft.
+  const oneClick=await service.remix('ball-match',{ready:true});
+  assert.equal(oneClick.game.status,'ready');
+  assert.equal((await service.get(oneClick.game.id)).status,'ready');
+  const overriddenReadyReq=await service.remix('ball-match',{ready:true,style:'pixel'});
+  assert.equal(overriddenReadyReq.game.status,'draft');
+
   // Once a template copy's files are edited (even while still in draft), handoff must fall back to the full build/verify workflow.
   await service.write(plain.game.id,[{path:'index.html',content:'<!doctype html><title>Half-edited</title>'}]);
   assert.equal((await service.get(plain.game.id)).status,'draft');
@@ -1572,7 +1610,8 @@ test('built-in published template remixes keep a clean title and emit dual-path 
   await mkdir(draftTplDir,{recursive:true});
   await writeFile(path.join(draftTplDir,'game.json'),JSON.stringify({...draft,id:'wip-template',title:'WIP Template',status:'draft',source:'template'}));
   await writeFile(path.join(draftTplDir,'index.html'),'<!doctype html><title>WIP</title>');
-  const wipRemix=await service.remix('wip-template');
+  const wipRemix=await service.remix('wip-template',{ready:true});
+  assert.equal(wipRemix.game.status,'draft');
   assert.match(wipRemix.game.title,/ remix$/);
   assert.doesNotMatch(wipRemix.agentInstruction,/deliver immediately with zero rebuild/);
 
@@ -1631,8 +1670,9 @@ test('gameHttp injects viewport guard only for iframe/guarded requests and keeps
   assert.equal(raw.status,200);
   assert.equal(raw.body,rawHtml);
   assert.doesNotMatch(raw.body,/data-om-viewport-guard/);
+  assert.doesNotMatch(raw.body,/data-om-audio-guard/);
 
-  // Iframe navigation (Sec-Fetch-Dest: iframe), explicit ?omViewportGuard=1, and ?omBridge=... all receive the guard.
+  // Iframe navigation (Sec-Fetch-Dest: iframe), explicit ?omViewportGuard=1, and ?omBridge=... all receive the guards.
   for(const [query,headers] of [
     ['',{host:'localhost:4380','sec-fetch-dest':'iframe'}],
     ['?omViewportGuard=1',{host:'localhost:4380'}],
@@ -1641,6 +1681,7 @@ test('gameHttp injects viewport guard only for iframe/guarded requests and keeps
     const guarded=await fetchEntry(query,headers);
     assert.equal(guarded.status,200);
     assert.match(guarded.body,/data-om-viewport-guard/);
+    assert.match(guarded.body,/data-om-audio-guard/);
     if(query.includes('omBridge'))assert.match(guarded.body,/data-om-preview-bridge/);
   }
 }));
@@ -1727,3 +1768,883 @@ test('injected viewport guard replays resize for late async listeners after a 0x
   roRecovery.flushRaf();
   assert.equal(roCalls,1);
 });
+
+test('gameHttp injects audio bridge only when audioBridge=1',()=>fixture(async(service,workspace)=>{
+  const {game}=await service.create(brief);
+  const rawHtml='<!doctype html><html><head><title>Audio Test</title></head><body><canvas id="c"></canvas></body></html>';
+  await service.write(game.id,[{path:'index.html',content:rawHtml}]);
+
+  async function fetchEntry(query=''){
+    let status=0;let body='';
+    await gameHttp(
+      {method:'GET',headers:{host:'localhost:4380','sec-fetch-dest':'empty'}} as any,
+      {writeHead(code:number){status=code;},end(chunk?:Buffer|string){body=chunk?chunk.toString():'';}} as any,
+      new URL(`/motion-api/games/${game.id}/play/index.html${query}`,'http://localhost:4380'),
+      workspace,
+      async()=>({}),
+    );
+    return {status,body};
+  }
+
+  const withoutBridge=await fetchEntry('');
+  assert.equal(withoutBridge.status,200);
+  assert.doesNotMatch(withoutBridge.body,/data-om-game-audio-bridge/);
+
+  const withBridge=await fetchEntry('?audioBridge=1');
+  assert.equal(withBridge.status,200);
+  assert.match(withBridge.body,/data-om-game-audio-bridge/);
+  assert.match(withBridge.body,/vela:game-audio/);
+  assert.match(withBridge.body,/audioStartMuted=1/);
+  assert.match(withBridge.body,/state\.hidden\|\|state\.muted/);
+  assert.doesNotMatch(withBridge.body,/data-om-audio-guard/);
+}));
+
+test('injected game audio bridge handles token-checked om:preview-audio and emits both ready messages',async()=>{
+  const {buildGameAudioBridgeScript}=await import('../shared/preview-bridge.ts');
+  const scriptMatch=buildGameAudioBridgeScript().match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  assert(scriptMatch,'game audio bridge script tag');
+  const bridgeSource=scriptMatch[1];
+
+  const listeners=new Map<string,Set<Function>>();
+  const readyMessages:any[]=[];
+  const parentWin={postMessage(msg:any){readyMessages.push(msg);}};
+  const otherWin={};
+
+  class FakeHTMLMediaElement{
+    volume=0.8;
+    muted=false;
+    play(){return Promise.resolve();}
+  }
+
+  const sfx=new FakeHTMLMediaElement();
+  const testBridge=['omb','feed','1'].join('_');
+  const wrongBridge=['omb','other','2'].join('_');
+  const win:any={
+    parent:parentWin,
+    location:{search:`?omBridge=${testBridge}&audioBridge=1`},
+    URLSearchParams,
+    HTMLMediaElement:FakeHTMLMediaElement,
+    document:{
+      visibilityState:'visible',
+      addEventListener(){},
+      querySelectorAll(){return [sfx];},
+    },
+    addEventListener(type:string,fn:Function){
+      let set=listeners.get(type);
+      if(!set){set=new Set();listeners.set(type,set);}
+      set.add(fn);
+    },
+    dispatchMessage(source:any,data:any){
+      for(const fn of [...(listeners.get('message')??[])])fn({source,data});
+    },
+  };
+  win.window=win;
+  runInNewContext(bridgeSource,win);
+
+  assert.deepEqual(readyMessages.map(m=>m.type),['vela:game-audio-ready','om:audio-guard-ready']);
+
+  // Non-parent sender or mismatched omBridge token must be ignored.
+  win.dispatchMessage(otherWin,{type:'om:preview-audio',token:testBridge,muted:true,volume:0.2});
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:wrongBridge,muted:true,volume:0.2});
+  assert.equal(sfx.muted,false);
+  assert.equal(sfx.volume,0.8);
+
+  // Matching token mutes the media element.
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:true,volume:0.5});
+  assert.equal(sfx.muted,true);
+  assert.ok(Math.abs(sfx.volume-0.4)<1e-6,`expected scaled volume 0.4, got ${sfx.volume}`);
+
+  // Unmuting at 50% restores audible playback at 0.8 * 0.5 = 0.4.
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:false,volume:0.5});
+  assert.equal(sfx.muted,false);
+  assert.ok(Math.abs(sfx.volume-0.4)<1e-6,`expected scaled volume 0.4, got ${sfx.volume}`);
+
+  // Feed audio protocol remains active on the same single controller.
+  win.dispatchMessage(parentWin,{type:'vela:game-audio',muted:false,volume:0.25});
+  assert.equal(sfx.muted,false);
+  assert.ok(Math.abs(sfx.volume-0.2)<1e-6,`expected scaled volume 0.2, got ${sfx.volume}`);
+});
+
+test('injected audio guard validates sender/token and applies mute and volume scaling to HTMLMediaElement',async()=>{
+  const {buildAudioGuardScript}=await import('../shared/preview-bridge.ts');
+  const scriptMatch=buildAudioGuardScript().match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  assert(scriptMatch,'audio guard script tag');
+  const guardSource=scriptMatch[1];
+
+  const listeners=new Map<string,Set<Function>>();
+  const readyMessages:any[]=[];
+  const parentWin={postMessage(msg:any){readyMessages.push(msg);}};
+  const otherWin={};
+
+  class FakeHTMLMediaElement{
+    _vol=1;
+    _muted=false;
+    get volume(){return this._vol;}
+    set volume(v:number){this._vol=v;}
+    get muted(){return this._muted;}
+    set muted(v:boolean){this._muted=v;}
+    play(){return Promise.resolve();}
+  }
+
+  class FakeAudio extends FakeHTMLMediaElement{
+    src?:string;
+    constructor(src?:string){super();this.src=src;}
+  }
+
+  const testBridge = ['omb', 'test', '1'].join('_');
+  const wrongBridge = ['omb', 'other', '2'].join('_');
+  const win:any={
+    parent:parentWin,
+    location:{search:`?omBridge=${testBridge}`},
+    URLSearchParams,
+    HTMLMediaElement:FakeHTMLMediaElement,
+    Audio:FakeAudio,
+    document:{readyState:'complete',querySelectorAll(){return [];}},
+    addEventListener(type:string,fn:Function){
+      let set=listeners.get(type);
+      if(!set){set=new Set();listeners.set(type,set);}
+      set.add(fn);
+    },
+    dispatchMessage(source:any,data:any){
+      for(const fn of [...(listeners.get('message')??[])])fn({source,data});
+    },
+  };
+  win.window=win;
+  runInNewContext(guardSource,win);
+
+  assert.equal(readyMessages.length,1);
+  assert.equal(readyMessages[0].type,'om:audio-guard-ready');
+  assert.equal(readyMessages[0].token,testBridge);
+
+  const sfx=new win.Audio('bgm.mp3');
+  sfx.volume=0.8;
+  assert.equal(sfx._vol,0.8);
+  assert.equal(sfx._muted,false);
+
+  // Messages from non-parent senders or with a wrong token must be ignored.
+  win.dispatchMessage(otherWin,{type:'om:preview-audio',token:testBridge,muted:true,volume:0.2});
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:wrongBridge,muted:true,volume:0.2});
+  assert.equal(sfx._muted,false);
+  assert.equal(sfx._vol,0.8);
+
+  // Valid parent message mutes underlying element while preserving logical volume/muted state.
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:true,volume:0.5});
+  assert.equal(sfx._muted,true);
+  assert.equal(sfx._vol,0);
+  assert.equal(sfx.volume,0.8);
+  assert.equal(sfx.muted,false);
+
+  // Unmuting at 50% scales underlying volume to 0.8 * 0.5 = 0.4.
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:false,volume:0.5});
+  assert.equal(sfx._muted,false);
+  assert.ok(Math.abs(sfx._vol-0.4)<1e-6,`expected scaled volume 0.4, got ${sfx._vol}`);
+});
+
+test('injected audio guard redirects Web Audio destination connect/disconnect and scales master gain',async()=>{
+  const {buildAudioGuardScript}=await import('../shared/preview-bridge.ts');
+  const scriptMatch=buildAudioGuardScript().match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  assert(scriptMatch,'audio guard script tag');
+  const guardSource=scriptMatch[1];
+
+  const listeners=new Map<string,Set<Function>>();
+  const parentWin={postMessage(){}};
+
+  class FakeAudioNode{
+    _targets=new Set<any>();
+    connect(dest:any){
+      this._targets.add(dest);
+      return dest;
+    }
+    disconnect(dest?:any){
+      if(arguments.length===0){
+        this._targets.clear();
+        return;
+      }
+      if(!this._targets.has(dest)){
+        const err=new Error('The given destination is not connected.');
+        err.name='InvalidAccessError';
+        throw err;
+      }
+      this._targets.delete(dest);
+    }
+  }
+
+  class FakeGainNode extends FakeAudioNode{
+    gain={value:1,setTargetAtTime(v:number){this.value=v;}};
+  }
+
+  let createdMasterGain:FakeGainNode|null=null;
+  class FakeAudioContext{
+    currentTime=0;
+    destination=new FakeAudioNode();
+    createGain(){
+      const g=new FakeGainNode();
+      if(!createdMasterGain)createdMasterGain=g;
+      return g;
+    }
+    createOscillator(){return new FakeAudioNode();}
+  }
+
+  const testBridge=['omb','webaudio','1'].join('_');
+  const win:any={
+    parent:parentWin,
+    location:{search:`?omBridge=${testBridge}`},
+    URLSearchParams,
+    AudioNode:FakeAudioNode,
+    AudioContext:FakeAudioContext,
+    document:{readyState:'complete',querySelectorAll(){return [];}},
+    addEventListener(type:string,fn:Function){
+      let set=listeners.get(type);
+      if(!set){set=new Set();listeners.set(type,set);}
+      set.add(fn);
+    },
+    dispatchMessage(source:any,data:any){
+      for(const fn of [...(listeners.get('message')??[])])fn({source,data});
+    },
+  };
+  win.window=win;
+  runInNewContext(guardSource,win);
+
+  const ctx=new win.AudioContext();
+  assert(createdMasterGain,'master gain node should be created');
+  assert(createdMasterGain._targets.has(ctx.destination),'master gain connects to real destination');
+
+  const osc=ctx.createOscillator();
+  osc.connect(ctx.destination);
+  assert(osc._targets.has(createdMasterGain),'source node connects through master gain');
+  assert(!osc._targets.has(ctx.destination),'source node bypasses direct destination');
+
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:true,volume:0.6});
+  assert.equal(createdMasterGain.gain.value,0);
+
+  win.dispatchMessage(parentWin,{type:'om:preview-audio',token:testBridge,muted:false,volume:0.6});
+  assert.ok(Math.abs(createdMasterGain.gain.value-0.6)<1e-6);
+
+  // Disconnecting with the original ctx.destination must translate to the master gain without throwing.
+  assert.doesNotThrow(()=>{osc.disconnect(ctx.destination);});
+  assert(!osc._targets.has(createdMasterGain),'source node disconnected from master gain');
+
+  // Calling disconnect(ctx.destination) again after disconnection preserves native InvalidAccessError.
+  assert.throws(()=>{osc.disconnect(ctx.destination);},{name:'InvalidAccessError'});
+});
+
+test('preview-url?warm=1 returns immediately and queues bounded non-blocking template prewarm', async () => {
+  await fixture(async (local, workspace) => {
+    const service = gameProjectsFor(workspace);
+    const { game } = await local.create(brief);
+    const templateDir = path.join(service.templates, 'racer');
+    await mkdir(templateDir, { recursive: true });
+    await writeFile(path.join(templateDir, 'game.json'), JSON.stringify({ ...game, id: 'racer', status: 'published', source: 'template' }));
+    await writeFile(path.join(templateDir, 'index.html'), '<title>Racer</title>');
+
+    const locatedIds: string[] = [];
+    let releaseLocate: (() => void) | null = null;
+    const locateGate = new Promise<void>(resolve => {
+      releaseLocate = resolve;
+    });
+    const originalLocate = service.locate.bind(service);
+    service.locate = async (id: string) => {
+      locatedIds.push(id);
+      await locateGate;
+      return { dir: templateDir, source: 'template' as const };
+    };
+
+    try {
+      let status = 0;
+      let body = '';
+      const handled = await gameHttp(
+        { method: 'GET', headers: {} } as any,
+        {
+          writeHead(code: number) { status = code; },
+          end(chunk?: unknown) { body = String(chunk ?? ''); },
+        } as any,
+        new URL('http://localhost/motion-api/games/racer/preview-url?warm=1'),
+        workspace,
+        async () => ({}),
+        undefined,
+        { localPreviewUrl: id => `http://127.0.0.1:4199/api/games/${id}/play/index.html` },
+      );
+
+      assert.equal(handled, true);
+      assert.equal(status, 200);
+      assert.deepEqual(JSON.parse(body), {
+        url: 'http://127.0.0.1:4199/api/games/racer/play/index.html',
+      });
+      // Non-blocking: preview-url returned even while locateGate is still pending.
+      assert.deepEqual(locatedIds, ['racer']);
+
+      // Duplicate prewarm requests for an active or completed id are deduplicated.
+      service.prewarm('racer');
+      assert.deepEqual(locatedIds, ['racer']);
+    } finally {
+      releaseLocate?.();
+      await Promise.resolve();
+      service.locate = originalLocate;
+    }
+  });
+});
+
+test('load-status and load-reset endpoints report template state and pause background prewarm during foreground load', async () => {
+  await fixture(async (local, workspace) => {
+    const service = gameProjectsFor(workspace);
+    const { game } = await local.create(brief);
+    for (const id of ['fg-game', 'bg-game']) {
+      const templateDir = path.join(service.templates, id);
+      await mkdir(templateDir, { recursive: true });
+      await writeFile(path.join(templateDir, 'game.json'), JSON.stringify({ ...game, id, status: 'published', source: 'template' }));
+      await writeFile(path.join(templateDir, 'index.html'), `<title>${id}</title>`);
+    }
+
+    const callOrder: string[] = [];
+    let releaseHosted!: () => void;
+    const hostedGate = new Promise<void>(resolve => { releaseHosted = resolve; });
+    const hosted = (service as any).hosted;
+    const origDir = hosted.directory.bind(hosted);
+    hosted.directory = async (id: string, dir: string) => {
+      callOrder.push(`dir:${id}`);
+      if (id === 'fg-game') await hostedGate;
+      return origDir(id, dir);
+    };
+    const origLocate = service.locate.bind(service);
+    service.locate = async (id: string) => {
+      callOrder.push(`prewarm:${id}`);
+      return origLocate(id);
+    };
+
+    try {
+      // GET load-status returns cached for local un-zipped templates.
+      let status = 0;
+      let body = '';
+      await gameHttp(
+        { method: 'GET', headers: {} } as any,
+        { writeHead(code: number) { status = code; }, end(chunk?: unknown) { body = String(chunk ?? ''); } } as any,
+        new URL('http://localhost/motion-api/games/fg-game/load-status'),
+        workspace,
+        async () => ({}),
+      );
+      assert.equal(status, 200);
+      assert.equal(JSON.parse(body).phase, 'cached');
+
+      // POST load-reset returns 200 JSON cleanly.
+      await gameHttp(
+        { method: 'POST', headers: {} } as any,
+        { writeHead(code: number) { status = code; }, end(chunk?: unknown) { body = String(chunk ?? ''); } } as any,
+        new URL('http://localhost/motion-api/games/fg-game/load-reset'),
+        workspace,
+        async () => ({}),
+      );
+      assert.equal(status, 200);
+      assert.deepEqual(JSON.parse(body), { reset: false });
+
+      // Start foreground load -> prewarm queued while foreground is busy must wait until foreground completes.
+      const fgPromise = service.staticFile('fg-game', 'index.html');
+      await new Promise(resolve => setTimeout(resolve, 10));
+      service.prewarm('bg-game');
+      assert.deepEqual(callOrder, ['dir:fg-game']);
+      releaseHosted();
+      await fgPromise;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(callOrder.includes('prewarm:bg-game'), true);
+    } finally {
+      service.locate = origLocate;
+      hosted.directory = origDir;
+    }
+  });
+});
+
+test('injectCocosChunkGuardHtml resolves out-of-order Cocos SystemJS chunks:/// imports and leaves plain HTML untouched', async () => {
+  const plain = Buffer.from('<html><body><script src="game.js"></script></body></html>');
+  assert.equal(injectCocosChunkGuardHtml(plain).toString(), plain.toString());
+
+  const cocosHtml = Buffer.from('<html><body><script src="src/system.bundle.js" charset="utf-8"></script></body></html>');
+  const guarded = injectCocosChunkGuardHtml(cocosHtml).toString('utf8');
+  assert.match(guarded, /data-om-cocos-chunk-guard="1"/);
+  assert.equal(injectCocosChunkGuardHtml(Buffer.from(guarded)).toString('utf8'), guarded);
+
+  const match = /<script data-om-cocos-chunk-guard="1">([\s\S]*?)<\/script>/.exec(guarded);
+  assert.ok(match);
+
+  const proto: Record<string, any> = {
+    register(name: string, deps: unknown[], declare: unknown) {
+      if (typeof name === 'string') sys.registerRegistry[name] = [deps, declare];
+    },
+    instantiate(url: string) {
+      const hit = sys.registerRegistry[url];
+      if (hit) {
+        sys.registerRegistry[url] = null;
+        return hit;
+      }
+      throw new Error(`Unexpected immediate fetch for ${url}`);
+    },
+  };
+  const sys: Record<string, any> = Object.assign(Object.create(proto), {
+    registerRegistry: Object.create(null),
+  });
+  vm.runInNewContext(match[1], { System: sys, setTimeout, clearTimeout, Map, Promise });
+
+  // Simulate resources bundle importing a chunks:/// module before main bundle registers it.
+  const instantiatePromise = sys.instantiate('chunks:///_virtual/mvc_View.ts', 'assets/resources/index.js');
+  const sentinelDeclare = () => ({});
+  sys.register('chunks:///_virtual/mvc_View.ts', [], sentinelDeclare);
+  const reg = await instantiatePromise;
+  assert.deepEqual(reg, [[], sentinelDeclare]);
+  assert.equal(sys.registerRegistry['chunks:///_virtual/mvc_View.ts'], null);
+});
+
+test('updateMeta supports correcting playableAd, orientation, and classification metadata while refreshing rawPrompt cleanly', () => fixture(async (_, workspace) => {
+  const { service } = await fakeKits(workspace);
+  const created = await service.create({
+    prompt: 'Idle cultivation progression game with persistent saves',
+    genre: 'casual',
+    style: 'anime',
+    setting: 'fantasy',
+    multiplayer: false,
+    orientation: 'portrait',
+    playableAd: true,
+  });
+  assert.equal(created.game.playableAd, true);
+  // Neutral metadata hint replaces mandatory playable-ad recipe command in agentInstruction,
+  // and initial build instructions do not ask upfront for local-market publication consent.
+  assert.match(created.agentInstruction, /UI composer metadata \(non-binding\)/);
+  assert.doesNotMatch(created.agentInstruction, /Ask for local-market publication consent/i);
+  assert.match(created.agentInstruction, /call openmotion_game_publish only when the user explicitly asks to publish/);
+  assert.doesNotMatch(created.agentInstruction, /^[\s\S]*\nBuild a single-player game\. Follow the playable-ad recipe/);
+
+  // Clearing playableAd refreshes stored rawPrompt so subsequent handoffs never resurrect Format: playable ad.
+  const cleared = await service.updateMeta(created.game.id, { playableAd: false, genre: 'story', style: null, setting: null });
+  assert.equal(cleared.playableAd, false);
+  assert.equal(cleared.genre, 'story');
+  assert.equal(cleared.style, null);
+  assert.equal(cleared.setting, null);
+  const handoffAfterClear = await service.handoff(created.game.id);
+  assert.doesNotMatch(handoffAfterClear.agentInstruction, /Format: playable ad/);
+  assert.match(handoffAfterClear.agentInstruction, /portrait 9:16 phone game/);
+
+  // Re-enabling playableAd works on single-player portrait, while contradictory landscape + playableAd=true rejects.
+  const reEnabled = await service.updateMeta(created.game.id, { playableAd: true });
+  assert.equal(reEnabled.playableAd, true);
+  await assert.rejects(
+    service.updateMeta(created.game.id, { orientation: 'landscape', playableAd: true }),
+    /playableAd requires a single-player portrait game/,
+  );
+
+  // Switching orientation to landscape alone auto-clears playableAd and strips portrait/ad suffixes.
+  const landscape = await service.updateMeta(created.game.id, { orientation: 'landscape' });
+  assert.equal(landscape.orientation, 'landscape');
+  assert.equal(landscape.playableAd, false);
+  const handoffLandscape = await service.handoff(created.game.id);
+  assert.doesNotMatch(handoffLandscape.agentInstruction, /Format: playable ad|portrait 9:16 phone game/);
+  await assert.rejects(
+    service.updateMeta(created.game.id, { playableAd: true }),
+    /playableAd requires a single-player portrait game/,
+  );
+}));
+
+test('shareStats follows web-publish store selection/key rules and is stripped on remix', () => fixture(async (service, dir) => {
+  const { game } = await service.create(brief);
+  const storeDir = path.join(dir, 'web-publications');
+  await mkdir(storeDir, { recursive: true });
+
+  // Multiple entries: an older non-entry publication plus a published index.html entry.
+  // GameProjects.get() must pick index.html using the same precedence as WebPublishService.status().
+  await writeFile(
+    path.join(storeDir, `game--${game.id}.json`),
+    JSON.stringify({
+      schemaVersion: 1,
+      reservations: {},
+      publications: {
+        'alt.html': {
+          schemaVersion: 1,
+          targetKind: 'game',
+          targetId: game.id,
+          projectId: game.id,
+          filePath: 'alt.html',
+          entryPath: 'alt.html',
+          status: 'published',
+          updatedAt: 2000,
+          stats: { plays: 99, uniquePlayers: 40 },
+        },
+        'index.html': {
+          schemaVersion: 1,
+          targetKind: 'game',
+          targetId: game.id,
+          projectId: game.id,
+          filePath: 'index.html',
+          entryPath: 'index.html',
+          status: 'published',
+          updatedAt: 1000,
+          stats: { plays: 27, uniquePlayers: 12 },
+        },
+      },
+    }),
+  );
+
+  const loaded = await service.get(game.id);
+  assert.deepEqual(loaded.shareStats, { status: 'published', plays: 27, uniquePlayers: 12 });
+
+  // Remixing a published game must NOT persist or inherit the source game's shareStats.
+  const { game: remixed } = await service.remix(game.id);
+  assert.equal(remixed.shareStats, undefined);
+  const rawRemixJson = JSON.parse(await readFile(path.join(service.root, remixed.id, 'game.json'), 'utf8')) as Record<string, unknown>;
+  assert.equal('shareStats' in rawRemixJson, false);
+
+  // Even if an older game.json contains stale persisted shareStats, get() strips it.
+  await writeFile(
+    path.join(service.root, remixed.id, 'game.json'),
+    JSON.stringify({ ...rawRemixJson, shareStats: { status: 'published', plays: 999, uniquePlayers: 500 } }),
+  );
+  const reloadedRemix = await service.get(remixed.id);
+  assert.equal(reloadedRemix.shareStats, undefined);
+
+  // Hashed storage key (>120 chars / non-simple chars) and legacy cloud-shares fallback must match WebPublishService.
+  const longId = `game-${'x'.repeat(130)}`;
+  const { createHash } = await import('node:crypto');
+  const hashedKey = createHash('sha256').update(longId, 'utf8').digest('hex').slice(0, 32);
+  await writeFile(
+    path.join(storeDir, `game--${hashedKey}.json`),
+    JSON.stringify({
+      schemaVersion: 1,
+      reservations: {},
+      publications: {
+        'index.html': {
+          schemaVersion: 1,
+          targetKind: 'game',
+          targetId: longId,
+          projectId: longId,
+          filePath: 'index.html',
+          entryPath: 'index.html',
+          status: 'stopped',
+          updatedAt: 3000,
+          stats: { plays: 8, uniquePlayers: 3 },
+        },
+      },
+    }),
+  );
+  const longStats = await readCachedWebPublishShareStats(dir, 'game', longId);
+  assert.deepEqual(longStats, { status: 'stopped', plays: 8, uniquePlayers: 3 });
+
+  // Legacy cloud-shares file fallback when primary web-publications JSON does not exist.
+  const legacyId = 'legacy-cloud-game';
+  const legacyDir = path.join(dir, 'cloud-shares');
+  await mkdir(legacyDir, { recursive: true });
+  const legacySafeKey = Buffer.from(`game-project:${legacyId}`, 'utf8').toString('base64url');
+  await writeFile(
+    path.join(legacyDir, `game-project__${legacySafeKey}.json`),
+    JSON.stringify({
+      kind: 'game-project',
+      projectId: legacyId,
+      entryPath: 'index.html',
+      status: 'active',
+      url: 'https://open-design.app/artifact/p1/s1',
+      updatedAt: 4000,
+    }),
+  );
+  const legacyStats = await readCachedWebPublishShareStats(dir, 'game', legacyId);
+  assert.deepEqual(legacyStats, { status: 'published', plays: 0, uniquePlayers: 0 });
+}));
+
+test('GET /api/games/external-feed and /motion-api/games/external-feed serve verified play-only external H5 games', () => fixture(async (_, workspace) => {
+  for (const endpoint of ['/api/games/external-feed', '/motion-api/games/external-feed']) {
+    let status = 0;
+    let body = '';
+    const handled = await gameHttp(
+      { method: 'GET' } as any,
+      {
+        writeHead(code: number) { status = code; },
+        end(value: any) { body = String(value ?? ''); },
+      } as any,
+      new URL(endpoint, 'http://localhost'),
+      workspace,
+      async () => ({}),
+    );
+    assert.equal(handled, true);
+    assert.equal(status, 200);
+    const payload = JSON.parse(body);
+    assert.equal(payload.schemaVersion, 1);
+    assert.equal(payload.sourceMode, 'external-embed');
+    assert.ok(Array.isArray(payload.games) && payload.games.length >= 10);
+    for (const game of payload.games) {
+      assert.equal(game.allowRemix, false);
+      assert.equal(game.ipClean, true);
+      assert.equal(game.probe?.passed, true);
+      assert.match(game.embedUrl, /^https:\/\//);
+    }
+    assert.doesNotMatch(body, /gamemonetize|gamepix|crazygames|poki\.com|wgplayground/i);
+    assert.doesNotMatch(body, /steal-an-egg|ride-your-pet/i);
+  }
+
+  let coverStatus = 0;
+  const coverHandled = await gameHttp(
+    { method: 'GET' } as any,
+    {
+      writeHead(code: number) { coverStatus = code; },
+      end() {},
+    } as any,
+    new URL('/api/games/external-cover/unknown-nonexistent-id', 'http://localhost'),
+    workspace,
+    async () => ({}),
+  );
+  assert.equal(coverHandled, true);
+  assert.equal(coverStatus, 404);
+
+  // Verify cover proxy blocks SVG XSS payloads and sets a sandboxed CSP on valid raster images.
+  const feedRes = await (async () => {
+    let body = '';
+    await gameHttp(
+      { method: 'GET' } as any,
+      { writeHead() {}, end(v: any) { body = String(v ?? ''); } } as any,
+      new URL('/api/games/external-feed', 'http://localhost'),
+      workspace,
+      async () => ({}),
+    );
+    return JSON.parse(body);
+  })();
+  const sampleWithCover = feedRes.games.find((g: any) => typeof g.coverUrl === 'string' && g.coverUrl);
+  assert.ok(sampleWithCover);
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      assert.equal(init?.redirect, 'error');
+      return new Response('<svg onload="alert(1)"/>', {
+        status: 200,
+        headers: { 'content-type': 'image/svg+xml' },
+      });
+    }) as typeof fetch;
+    let svgStatus = 0;
+    await gameHttp(
+      { method: 'GET' } as any,
+      { writeHead(code: number) { svgStatus = code; }, end() {} } as any,
+      new URL(`/api/games/external-cover/${encodeURIComponent(sampleWithCover.id)}`, 'http://localhost'),
+      workspace,
+      async () => ({}),
+    );
+    assert.equal(svgStatus, 404);
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    globalThis.fetch = (async () => new Response(pngBytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.length) },
+    })) as typeof fetch;
+    let okStatus = 0;
+    let okHeaders: Record<string, any> = {};
+    let okBody: Buffer | null = null;
+    await gameHttp(
+      { method: 'GET' } as any,
+      {
+        writeHead(code: number, headers: Record<string, any>) { okStatus = code; okHeaders = headers; },
+        end(v: any) { okBody = Buffer.isBuffer(v) ? v : Buffer.from(v ?? ''); },
+      } as any,
+      new URL(`/api/games/external-cover/${encodeURIComponent(sampleWithCover.id)}`, 'http://localhost'),
+      workspace,
+      async () => ({}),
+    );
+    assert.equal(okStatus, 200);
+    assert.equal(okHeaders['Content-Type'], 'image/png');
+    assert.equal(okHeaders['X-Content-Type-Options'], 'nosniff');
+    assert.equal(okHeaders['Content-Security-Policy'], "default-src 'none'; sandbox");
+    assert.deepEqual(okBody, pngBytes);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}));
+
+test('external feed negative-caches an unreachable OPENGAME_EXTERNAL_FEED_URL and serves the local snapshot immediately', async () => {
+  const remoteUrl = 'https://external-feed.invalid/feed.json';
+  const previousUrl = process.env.OPENGAME_EXTERNAL_FEED_URL;
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  process.env.OPENGAME_EXTERNAL_FEED_URL = remoteUrl;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error('remote feed unreachable');
+  }) as typeof fetch;
+  try {
+    const first = await loadExternalPlayableFeed();
+    assert.equal(fetchCalls, 1);
+    assert.ok(first.games.length >= 10);
+
+    const startedAt = Date.now();
+    const second = await loadExternalPlayableFeed();
+    assert.equal(fetchCalls, 1, 'a failed remote feed is not retried inside the negative-cache window');
+    assert.deepEqual(second.games.map(game => game.id), first.games.map(game => game.id));
+    assert.ok(Date.now() - startedAt < 1000, 'the local snapshot is served without waiting on the remote timeout');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousUrl === undefined) delete process.env.OPENGAME_EXTERNAL_FEED_URL;
+    else process.env.OPENGAME_EXTERNAL_FEED_URL = previousUrl;
+  }
+});
+
+test('inspectPublishPortability catches dynamic asset concatenation, startsWith("/") guards, and hidden DOM <img> canvas sprites', () => {
+  // 1. Dynamic /motion-api/assets/ concatenation -> error diagnostic
+  const concatRes = inspectPublishPortability(
+    new Map([['client.js', 'const u = `/motion-api/assets/${id}/versions/${ver}/media`;']]),
+    '<!doctype html><canvas id="c"></canvas>',
+  );
+  assert.equal(concatRes.diagnostics.length, 1);
+  assert.match(concatRes.diagnostics[0].message, /Dynamic concatenation/);
+
+  // 2. Prefix guard startsWith('/') on asset URL -> warning
+  const prefixRes = inspectPublishPortability(
+    new Map([['client.js', 'const ASSETS={bg:"/motion-api/assets/a/versions/b/media"}; function load(src){ const i=new Image(); if(src.startsWith("/")) i.src=src; return i; }']]),
+    '<!doctype html><canvas id="c"></canvas>',
+  );
+  assert.equal(prefixRes.diagnostics.length, 0);
+  assert.equal(prefixRes.warnings.length, 1);
+  assert.match(prefixRes.warnings[0], /startsWith\('\/'\)/);
+
+  // 3. Hidden DOM <img> reused for canvas drawImage (including inside full <html><body><main> nesting) -> warning; attribute values containing "hidden" do NOT false-flag
+  const hiddenImgRes = inspectPublishPortability(
+    new Map([['client.js', 'const pup = document.getElementById("mascot"); pup.src = assets.pup; ctx.drawImage(pup, 0, 0);']]),
+    '<!doctype html><html><head><title>t</title></head><body><main><canvas id="board"></canvas><div id="end" hidden><div class="inner"><img id="mascot" alt=""></div></div></main></body></html>',
+  );
+  assert.equal(hiddenImgRes.diagnostics.length, 0);
+  assert.equal(hiddenImgRes.warnings.length, 1);
+  assert.match(hiddenImgRes.warnings[0], /hidden DOM <img id="mascot">/);
+
+  const visibleClassImgRes = inspectPublishPortability(
+    new Map([['client.js', 'const logo = document.getElementById("logo"); ctx.drawImage(logo, 0, 0);']]),
+    '<!doctype html><html><body><canvas id="board"></canvas><div class="hidden-xs" data-state="hidden"><img class="hidden-sm" alt="hidden badge" id="logo"></div></body></html>',
+  );
+  assert.equal(visibleClassImgRes.diagnostics.length, 0);
+  assert.equal(visibleClassImgRes.warnings.length, 0);
+
+  // 4. Form submit handler / non-dialog submit button (explicit or implicit) -> diagnostic; <form method="dialog"> / method=dialog allowed consistently
+  const formRes = inspectPublishPortability(
+    new Map([['client.js', 'document.addEventListener("submit", e => { e.preventDefault(); start(); });']]),
+    '<!doctype html><form id="seed"><button id="start" type="submit">Start</button></form>',
+  );
+  assert.equal(formRes.diagnostics.length, 2);
+  assert.match(formRes.diagnostics[0].message, /allow-forms/);
+  assert.match(formRes.diagnostics[1].message, /allow-forms/);
+
+  const implicitSubmitRes = inspectPublishPortability(
+    new Map([['client.js', 'console.log("ok");']]),
+    '<!doctype html><form id="seed"><button id="start">Start</button></form>',
+  );
+  assert.equal(implicitSubmitRes.diagnostics.length, 1);
+  assert.match(implicitSubmitRes.diagnostics[0].message, /allow-forms/);
+
+  const dialogFormRes = inspectPublishPortability(
+    new Map([['client.js', 'document.querySelector("#start").addEventListener("click", () => start());']]),
+    '<!doctype html><form id="inert"><button type="button">No-op</button></form><dialog><form method="dialog"><button type="submit">Close</button></form></dialog><button id="start" type="button">Start</button>',
+  );
+  assert.equal(dialogFormRes.diagnostics.length, 0);
+
+  const unquotedDialogSubmitRes = inspectPublishPortability(
+    new Map([['client.js', 'document.querySelector("form").addEventListener("submit", () => logClose());']]),
+    '<!doctype html><dialog><form method=dialog onsubmit="void 0"><button type=submit>Close</button></form></dialog>',
+  );
+  assert.equal(unquotedDialogSubmitRes.diagnostics.length, 0);
+
+  // 5. Clean literal URL + if (url) + offscreen new Image() -> 0 errors, 0 warnings
+  const cleanRes = inspectPublishPortability(
+    new Map([['client.js', 'const ASSETS={bg:"/motion-api/assets/a/versions/b/media"}; const img=new Image(); if(ASSETS.bg) img.src=ASSETS.bg; ctx.drawImage(img,0,0);']]),
+    '<!doctype html><canvas id="board"></canvas>',
+  );
+  assert.equal(cleanRes.diagnostics.length, 0);
+  assert.equal(cleanRes.warnings.length, 0);
+});
+
+test('validate surfaces cloud-publish portability hazards as warnings without blocking local publish', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'openmotion-portability-local-'));
+  try {
+    const games = new GameProjects(dir);
+    const { game } = await games.create({ prompt: 'Local form test', genre: 'casual', style: 'pixel', setting: 'modern', multiplayer: false });
+    await games.write(game.id, [
+      { path: 'index.html', content: '<!doctype html><canvas id="c"></canvas><form id="f"><button type="submit">Go</button></form><script type="module" src="./client.js"></script>' },
+      { path: 'client.js', content: 'document.getElementById("f").addEventListener("submit", e => e.preventDefault());' },
+    ]);
+    const validation = await games.validate(game.id);
+    assert.equal(validation.passed, true);
+    assert.ok(validation.warnings.some(w => /Cloud-publish portability warning in index\.html:.*allow-forms/.test(w)));
+    assert.ok(validation.warnings.some(w => /Cloud-publish portability warning in client\.js:.*allow-forms/.test(w)));
+    const published = await games.publish(game.id);
+    assert.equal(published.game.status, 'published');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('writing non-playable auxiliary files preserves ready/published status and pristine template copy flag', () => fixture(async service => {
+  const { game } = await service.create({
+    prompt: 'Arcade rhythm tapper',
+    genre: 'casual',
+    style: 'pixel',
+    setting: 'retro',
+    multiplayer: false,
+  });
+  await service.status(game.id, 'ready');
+
+  // Writing WeChat port and design/playtest auxiliary files on a ready game must not downgrade it to building.
+  await service.write(game.id, [
+    { path: 'wechat-minigame/game.js', content: 'console.log("wx");' },
+    { path: 'wechat-minigame/port-report.json', content: '{"smokeTest":"passed"}' },
+    { path: 'design/notes.md', content: '# Notes' },
+    { path: 'assets/playtests/summary.json', content: '{"ok":true}' },
+    { path: 'assets-raw/brief.txt', content: 'brief' },
+  ]);
+  assert.equal((await service.get(game.id)).status, 'ready');
+
+  // Same for a published game: canonical lowercase auxiliary writes preserve published status.
+  await service.publish(game.id);
+  assert.equal((await service.get(game.id)).status, 'published');
+  await service.write(game.id, [
+    { path: 'wechat-minigame/game.json', content: '{"deviceOrientation":"portrait"}' },
+  ]);
+  assert.equal((await service.get(game.id)).status, 'published');
+
+  // Private local publish records under publish/ cannot be written via writeSourceFiles.
+  await assert.rejects(
+    service.write(game.id, [{ path: 'publish/wechat.json', content: '{"appid":"wx1234567890abcdef"}' }]),
+    /Only game text source may be written/,
+  );
+  assert.equal((await service.get(game.id)).status, 'published');
+
+  // Non-canonical case variants (which create distinct directories on case-sensitive Linux filesystems) still downgrade status.
+  await service.write(game.id, [
+    { path: 'WECHAT-MINIGAME/Helper.js', content: 'export const ok = true;' },
+  ]);
+  assert.equal((await service.get(game.id)).status, 'building');
+  await service.status(game.id, 'ready');
+  await service.publish(game.id);
+
+  // A prefix-lookalike directory outside the auxiliary allowlist still downgrades status to building.
+  await service.write(game.id, [
+    { path: 'wechat-minigame-extra/helper.js', content: 'export const x = 1;' },
+  ]);
+  assert.equal((await service.get(game.id)).status, 'building');
+
+  // A mixed batch containing both auxiliary and playable files still downgrades status to building.
+  await service.status(game.id, 'ready');
+  await service.write(game.id, [
+    { path: 'wechat-minigame/game.js', content: 'console.log("wx2");' },
+    { path: 'index.html', content: '<!doctype html><title>Updated</title>' },
+  ]);
+  assert.equal((await service.get(game.id)).status, 'building');
+
+  // Auxiliary writes on a pristine built-in template copy keep pristineTemplateCopy intact, while playable edits clear it.
+  const templateDir = path.join(service.templates, 'aux-pristine-tpl');
+  await mkdir(templateDir, { recursive: true });
+  await writeFile(path.join(templateDir, 'game.json'), JSON.stringify({
+    ...game,
+    id: 'aux-pristine-tpl',
+    title: 'Pristine Template',
+    status: 'ready',
+    source: 'template',
+    cover: null,
+  }));
+  await writeFile(path.join(templateDir, 'index.html'), '<!doctype html><title>Pristine</title>');
+  const remixed = await service.remix('aux-pristine-tpl');
+  assert.match((await service.handoff(remixed.game.id)).agentInstruction, /deliver immediately with zero rebuild/);
+
+  await service.write(remixed.game.id, [
+    { path: 'wechat-minigame/game.js', content: 'console.log("wx");' },
+  ]);
+  assert.match((await service.handoff(remixed.game.id)).agentInstruction, /deliver immediately with zero rebuild/);
+
+  await service.write(remixed.game.id, [
+    { path: 'index.html', content: '<!doctype html><title>Edited</title>' },
+  ]);
+  assert.doesNotMatch((await service.handoff(remixed.game.id)).agentInstruction, /deliver immediately with zero rebuild/);
+}));
